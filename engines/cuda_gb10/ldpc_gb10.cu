@@ -1,0 +1,1567 @@
+// ============================================================================
+// NVIDIA DGX Spark (GB10 / sm_121) Native CUDA 13.0 AR4JA LDPC Decoder Engine
+// engines/cuda_gb10/ldpc_gb10.cu
+//
+// CCSDS AR4JA Rate-1/2 (K=1024, N=2560, M=1536, P=512, Z=128)
+// Algorithm: Row-Layered Gauss-Seidel Approximate-Min* (Dr. C. R. Jones, MILCOM 2003)
+//   - 12 conflict-free Z=128 circulant layers (8 deg-6 + 4 deg-3)
+//   - 128 threads (4 warps) per threadblock = 1 full circulant layer in parallel
+//   - L_v (2,560 nodes) resident in Shared Memory (5-10 KB/block)
+//   - R_{m,d} (60 edges/thread) resident 100% in thread-local registers
+//   - Intrinsic check-message damping (default beta = 0.9375 = 15/16)
+//   - Stateless counter-based Philox-4x32-10 + Box-Muller AWGN (O(1) cw_id replay)
+//   - Three execution modes: bf16 (1 CW/blk), fp32 (1 CW/blk), fp16x2 (2 CW/blk SIMD)
+// ============================================================================
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "ar4ja_circulant_table.h"
+
+namespace fs = std::filesystem;
+using namespace ar4ja_r12;
+
+#define CUDA_CHECK(call)                                                       \
+    do {                                                                       \
+        cudaError_t err__ = (call);                                            \
+        if (err__ != cudaSuccess) {                                            \
+            std::fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__,        \
+                         __LINE__, cudaGetErrorString(err__));                 \
+            std::exit(1);                                                      \
+        }                                                                      \
+    } while (0)
+
+// ----------------------------------------------------------------------------
+// Bit-exact IEEE Round-to-Nearest-Even (RNE) BF16 <-> FP32 helpers (host+dev)
+// Matches QuietBox 2 round_bf16_rne verbatim
+// ----------------------------------------------------------------------------
+__host__ __device__ __forceinline__ uint32_t f32_to_u32(float f) {
+#ifdef __CUDA_ARCH__
+    return __float_as_uint(f);
+#else
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+#endif
+}
+
+__host__ __device__ __forceinline__ float u32_to_f32(uint32_t u) {
+#ifdef __CUDA_ARCH__
+    return __uint_as_float(u);
+#else
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+#endif
+}
+
+__host__ __device__ __forceinline__ uint16_t f32_to_bf16_rne(float f) {
+    uint32_t u = f32_to_u32(f);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += (0x7FFFu + lsb);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__host__ __device__ __forceinline__ float bf16_to_f32(uint16_t b) {
+    return u32_to_f32(static_cast<uint32_t>(b) << 16);
+}
+
+__host__ __device__ __forceinline__ float round_bf16_f32(float f) {
+    return bf16_to_f32(f32_to_bf16_rne(f));
+}
+
+__host__ __device__ __forceinline__ uint32_t pack_bf16x2(uint16_t lo, uint16_t hi) {
+    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+
+__host__ __device__ __forceinline__ uint16_t unpack_bf16_lo(uint32_t p) {
+    return static_cast<uint16_t>(p & 0xFFFFu);
+}
+
+__host__ __device__ __forceinline__ uint16_t unpack_bf16_hi(uint32_t p) {
+    return static_cast<uint16_t>(p >> 16);
+}
+
+// ----------------------------------------------------------------------------
+// Stateless Counter-Based Philox-4x32-10 PRNG (Salmon et al., SC11)
+// ----------------------------------------------------------------------------
+struct Uint4x32 {
+    uint32_t x, y, z, w;
+};
+
+__host__ __device__ __forceinline__ void mulhilo32(uint32_t a, uint32_t b,
+                                                   uint32_t& hi, uint32_t& lo) {
+    uint64_t prod = static_cast<uint64_t>(a) * static_cast<uint64_t>(b);
+    lo = static_cast<uint32_t>(prod);
+    hi = static_cast<uint32_t>(prod >> 32);
+}
+
+__host__ __device__ __forceinline__ Uint4x32 philox4x32_10(uint32_t c0, uint32_t c1,
+                                                           uint32_t c2, uint32_t c3,
+                                                           uint32_t k0, uint32_t k1) {
+    constexpr uint32_t M0 = 0xD2511F53u;
+    constexpr uint32_t M1 = 0xCD9E8D57u;
+    constexpr uint32_t W0 = 0x9E3779B9u;
+    constexpr uint32_t W1 = 0xBB67AE85u;
+
+#ifdef __CUDA_ARCH__
+    #pragma unroll
+#endif
+    for (int r = 0; r < 10; ++r) {
+        uint32_t hi0, lo0, hi1, lo1;
+        mulhilo32(M0, c0, hi0, lo0);
+        mulhilo32(M1, c2, hi1, lo1);
+        uint32_t n0 = hi1 ^ c1 ^ k0;
+        uint32_t n1 = lo1;
+        uint32_t n2 = hi0 ^ c3 ^ k1;
+        uint32_t n3 = lo0;
+        c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+        k0 += W0;
+        k1 += W1;
+    }
+    return {c0, c1, c2, c3};
+}
+
+__host__ __device__ __forceinline__ float u32_to_uniform_open01(uint32_t u) {
+    return (static_cast<float>(u >> 8) + 0.5f) * (1.0f / 16777216.0f);
+}
+
+__host__ __device__ __forceinline__ void box_muller_pair(uint32_t r0, uint32_t r1,
+                                                         float& g0, float& g1) {
+    float u1 = u32_to_uniform_open01(r0);
+    float u2 = u32_to_uniform_open01(r1);
+#ifdef __CUDA_ARCH__
+    float rad = sqrtf(-2.0f * __logf(u1));
+    float s, c;
+    __sincosf(6.2831853071795864769f * u2, &s, &c);
+    g0 = rad * c;
+    g1 = rad * s;
+#else
+    float rad = std::sqrt(-2.0f * std::log(u1));
+    float theta = 6.2831853071795864769f * u2;
+    g0 = rad * std::cos(theta);
+    g1 = rad * std::sin(theta);
+#endif
+}
+
+// ----------------------------------------------------------------------------
+// Dr. Jones' Branchless 2-Region Approximate-Min* (MILCOM 2003)
+// Exact match to QuietBox 2 compute_trisc.cpp
+// ----------------------------------------------------------------------------
+__host__ __device__ __forceinline__ float amin_star_f32(float a, float b) {
+    float min_v = fminf(a, b);
+    float max_v = fmaxf(a, b);
+    float diff  = max_v - min_v;
+    float line1 = 0.69315f - 0.4000f * diff;
+    float line2 = 0.65715f - 0.3280f * diff;
+    float corr  = fmaxf(fmaxf(line1, line2), 0.0f);
+    return fmaxf(min_v - corr, 0.0f);
+}
+
+__host__ __device__ __forceinline__ float copysign_xor_f32(float mag, uint32_t sign_bits) {
+    uint32_t m = f32_to_u32(mag) & 0x7FFFFFFFu;
+    return u32_to_f32(m | (sign_bits & 0x80000000u));
+}
+
+// ----------------------------------------------------------------------------
+// Native Blackwell __half2 2-CW SIMD Approximate-Min*
+// ----------------------------------------------------------------------------
+__device__ __forceinline__ uint32_t h2_to_u32(__half2 v) {
+    return *reinterpret_cast<uint32_t*>(&v);
+}
+
+__device__ __forceinline__ __half2 u32_to_h2(uint32_t u) {
+    return *reinterpret_cast<__half2*>(&u);
+}
+
+__device__ __forceinline__ __half2 amin_star_h2(__half2 a, __half2 b) {
+    const __half2 zero   = __float2half2_rn(0.0f);
+    const __half2 c1_i   = __float2half2_rn(0.69315f);
+    const __half2 c1_s   = __float2half2_rn(-0.4000f);
+    const __half2 c2_i   = __float2half2_rn(0.65715f);
+    const __half2 c2_s   = __float2half2_rn(-0.3280f);
+
+    __half2 min_v = __hmin2(a, b);
+    __half2 max_v = __hmax2(a, b);
+    __half2 diff  = __hsub2(max_v, min_v);
+    __half2 line1 = __hfma2(c1_s, diff, c1_i);
+    __half2 line2 = __hfma2(c2_s, diff, c2_i);
+    __half2 corr  = __hmax2(__hmax2(line1, line2), zero);
+    return __hmax2(__hsub2(min_v, corr), zero);
+}
+
+__device__ __forceinline__ __half2 copysign_xor_h2(__half2 mag, uint32_t sign_bits) {
+    uint32_t m = h2_to_u32(mag) & 0x7FFF7FFFu;
+    return u32_to_h2(m | (sign_bits & 0x80008000u));
+}
+
+// ----------------------------------------------------------------------------
+// Device Telemetry Counters
+// ----------------------------------------------------------------------------
+struct SimCounters {
+    unsigned long long blocks_claimed;
+    unsigned long long blocks_done;
+    unsigned long long total_fe;
+    unsigned long long total_be;
+    unsigned long long total_iters;
+};
+
+// ============================================================================
+// KERNEL 1: BF16-RNE Storage (5.12 KB SMEM) + FP32 Compute (1 CW / Block)
+// R_{m,d} packed as 30 x uint32_t in thread-local registers (0 spills)
+// ============================================================================
+__global__ void __launch_bounds__(128, 5)
+ldpc_ar4ja_bf16_kernel(
+    float mu_llr,
+    float sigma_llr,
+    float damping,
+    uint32_t max_iter,
+    uint64_t max_blocks,
+    uint64_t min_fe,
+    uint64_t global_seed,
+    SimCounters* __restrict__ counters,
+    uint16_t* __restrict__ verify_llrs,
+    uint32_t* __restrict__ verify_iters,
+    uint32_t* __restrict__ verify_fe,
+    uint32_t* __restrict__ verify_be
+) {
+    __shared__ uint16_t smem_L[N_VNODES];
+
+    const int tid = threadIdx.x;
+    const bool is_verify = (verify_llrs != nullptr);
+    const uint32_t seed_lo = static_cast<uint32_t>(global_seed & 0xFFFFFFFFull);
+    const uint32_t seed_hi = static_cast<uint32_t>(global_seed >> 32);
+
+    while (true) {
+        uint64_t cw_start = 0;
+        uint64_t cw_end   = 0;
+
+        if (is_verify) {
+            cw_start = blockIdx.x;
+            cw_end   = cw_start + 1;
+        } else {
+            __shared__ uint64_t s_cw_base;
+            __shared__ int s_stop;
+            if (tid == 0) {
+                unsigned long long cur_fe = atomicAdd(&counters->total_fe, 0ull);
+                if (cur_fe >= min_fe) {
+                    s_stop = 1;
+                } else {
+                    constexpr unsigned long long CHUNK = 16ull;
+                    unsigned long long base = atomicAdd(&counters->blocks_claimed, CHUNK);
+                    if (base >= max_blocks) {
+                        s_stop = 1;
+                    } else {
+                        s_cw_base = base;
+                        s_stop = 0;
+                    }
+                }
+            }
+            __syncthreads();
+            if (s_stop) return;
+            cw_start = s_cw_base;
+            cw_end   = (cw_start + 16ull < max_blocks) ? (cw_start + 16ull) : max_blocks;
+        }
+
+        uint32_t local_blocks = 0;
+        uint32_t local_fe     = 0;
+        uint32_t local_be     = 0;
+        uint32_t local_iters  = 0;
+
+        for (uint64_t cw_id = cw_start; cw_id < cw_end; ++cw_id) {
+            if (!is_verify && (cw_id > cw_start)) {
+                __shared__ int s_early_fe;
+                if (tid == 0) {
+                    s_early_fe = (atomicAdd(&counters->total_fe, 0ull) >= min_fe) ? 1 : 0;
+                }
+                __syncthreads();
+                if (s_early_fe) break;
+            }
+
+            if (is_verify) {
+                const uint16_t* src = verify_llrs + cw_id * N_VNODES;
+                #pragma unroll
+                for (int k = 0; k < 20; ++k) {
+                    smem_L[k * 128 + tid] = src[k * 128 + tid];
+                }
+            } else {
+                const uint32_t cw_lo = static_cast<uint32_t>(cw_id & 0xFFFFFFFFull);
+                const uint32_t cw_hi = static_cast<uint32_t>(cw_id >> 32);
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    Uint4x32 rnd = philox4x32_10(cw_lo, cw_hi, static_cast<uint32_t>(tid),
+                                                 static_cast<uint32_t>(b), seed_lo, seed_hi);
+                    float g0, g1, g2, g3;
+                    box_muller_pair(rnd.x, rnd.y, g0, g1);
+                    box_muller_pair(rnd.z, rnd.w, g2, g3);
+                    smem_L[(b * 4 + 0) * 128 + tid] = f32_to_bf16_rne(mu_llr + sigma_llr * g0);
+                    smem_L[(b * 4 + 1) * 128 + tid] = f32_to_bf16_rne(mu_llr + sigma_llr * g1);
+                    smem_L[(b * 4 + 2) * 128 + tid] = f32_to_bf16_rne(mu_llr + sigma_llr * g2);
+                    smem_L[(b * 4 + 3) * 128 + tid] = f32_to_bf16_rne(mu_llr + sigma_llr * g3);
+                }
+                #pragma unroll
+                for (int p = 16; p < 20; ++p) {
+                    smem_L[p * 128 + tid] = 0u;
+                }
+            }
+            __syncthreads();
+
+            uint32_t R6[NUM_DEG6_LAYERS][3];
+            uint32_t R3[NUM_DEG3_LAYERS][2];
+
+            uint32_t iters_used = max_iter;
+            bool converged = false;
+
+            for (uint32_t iter = 0; iter < max_iter; ++iter) {
+                #pragma unroll
+                for (int l = 0; l < NUM_DEG6_LAYERS; ++l) {
+                    const int v0 = DEG6_LAYERS[l][0].col_base + ((tid + DEG6_LAYERS[l][0].shift) & 127);
+                    const int v1 = DEG6_LAYERS[l][1].col_base + ((tid + DEG6_LAYERS[l][1].shift) & 127);
+                    const int v2 = DEG6_LAYERS[l][2].col_base + ((tid + DEG6_LAYERS[l][2].shift) & 127);
+                    const int v3 = DEG6_LAYERS[l][3].col_base + ((tid + DEG6_LAYERS[l][3].shift) & 127);
+                    const int v4 = DEG6_LAYERS[l][4].col_base + ((tid + DEG6_LAYERS[l][4].shift) & 127);
+                    const int v5 = DEG6_LAYERS[l][5].col_base + ((tid + DEG6_LAYERS[l][5].shift) & 127);
+
+                    float q0 = bf16_to_f32(smem_L[v0]);
+                    float q1 = bf16_to_f32(smem_L[v1]);
+                    float q2 = bf16_to_f32(smem_L[v2]);
+                    float q3 = bf16_to_f32(smem_L[v3]);
+                    float q4 = bf16_to_f32(smem_L[v4]);
+                    float q5 = bf16_to_f32(smem_L[v5]);
+
+                    if (iter > 0) {
+                        q0 = round_bf16_f32(q0 - bf16_to_f32(unpack_bf16_lo(R6[l][0])));
+                        q1 = round_bf16_f32(q1 - bf16_to_f32(unpack_bf16_hi(R6[l][0])));
+                        q2 = round_bf16_f32(q2 - bf16_to_f32(unpack_bf16_lo(R6[l][1])));
+                        q3 = round_bf16_f32(q3 - bf16_to_f32(unpack_bf16_hi(R6[l][1])));
+                        q4 = round_bf16_f32(q4 - bf16_to_f32(unpack_bf16_lo(R6[l][2])));
+                        q5 = round_bf16_f32(q5 - bf16_to_f32(unpack_bf16_hi(R6[l][2])));
+                    }
+
+                    uint32_t s_tot = (f32_to_u32(q0) ^ f32_to_u32(q3))
+                                   ^ (f32_to_u32(q1) ^ f32_to_u32(q4))
+                                   ^ (f32_to_u32(q2) ^ f32_to_u32(q5));
+
+                    float m03 = amin_star_f32(fabsf(q0), fabsf(q3));
+                    float m14 = amin_star_f32(fabsf(q1), fabsf(q4));
+                    float m25 = amin_star_f32(fabsf(q2), fabsf(q5));
+
+                    float m_oth0 = amin_star_f32(m14, m25);
+                    float r0_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth0, fabsf(q3)) * damping, s_tot ^ f32_to_u32(q0)));
+                    float r3_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth0, fabsf(q0)) * damping, s_tot ^ f32_to_u32(q3)));
+
+                    float m_oth1 = amin_star_f32(m03, m25);
+                    float r1_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth1, fabsf(q4)) * damping, s_tot ^ f32_to_u32(q1)));
+                    float r4_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth1, fabsf(q1)) * damping, s_tot ^ f32_to_u32(q4)));
+
+                    float m_oth2 = amin_star_f32(m03, m14);
+                    float r2_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth2, fabsf(q5)) * damping, s_tot ^ f32_to_u32(q2)));
+                    float r5_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth2, fabsf(q2)) * damping, s_tot ^ f32_to_u32(q5)));
+
+                    R6[l][0] = pack_bf16x2(f32_to_bf16_rne(r0_f), f32_to_bf16_rne(r1_f));
+                    R6[l][1] = pack_bf16x2(f32_to_bf16_rne(r2_f), f32_to_bf16_rne(r3_f));
+                    R6[l][2] = pack_bf16x2(f32_to_bf16_rne(r4_f), f32_to_bf16_rne(r5_f));
+
+                    smem_L[v0] = f32_to_bf16_rne(q0 + r0_f);
+                    smem_L[v1] = f32_to_bf16_rne(q1 + r1_f);
+                    smem_L[v2] = f32_to_bf16_rne(q2 + r2_f);
+                    smem_L[v3] = f32_to_bf16_rne(q3 + r3_f);
+                    smem_L[v4] = f32_to_bf16_rne(q4 + r4_f);
+                    smem_L[v5] = f32_to_bf16_rne(q5 + r5_f);
+                    __syncthreads();
+                }
+
+                #pragma unroll
+                for (int l = 0; l < NUM_DEG3_LAYERS; ++l) {
+                    const int v0 = DEG3_LAYERS[l][0].col_base + ((tid + DEG3_LAYERS[l][0].shift) & 127);
+                    const int v1 = DEG3_LAYERS[l][1].col_base + ((tid + DEG3_LAYERS[l][1].shift) & 127);
+                    const int v2 = DEG3_LAYERS[l][2].col_base + ((tid + DEG3_LAYERS[l][2].shift) & 127);
+
+                    float q0 = bf16_to_f32(smem_L[v0]);
+                    float q1 = bf16_to_f32(smem_L[v1]);
+                    float q2 = bf16_to_f32(smem_L[v2]);
+
+                    if (iter > 0) {
+                        q0 = round_bf16_f32(q0 - bf16_to_f32(unpack_bf16_lo(R3[l][0])));
+                        q1 = round_bf16_f32(q1 - bf16_to_f32(unpack_bf16_hi(R3[l][0])));
+                        q2 = round_bf16_f32(q2 - bf16_to_f32(unpack_bf16_lo(R3[l][1])));
+                    }
+
+                    uint32_t s_tot = f32_to_u32(q0) ^ f32_to_u32(q1) ^ f32_to_u32(q2);
+
+                    float r0_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(fabsf(q1), fabsf(q2)) * damping, s_tot ^ f32_to_u32(q0)));
+                    float r1_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(fabsf(q0), fabsf(q2)) * damping, s_tot ^ f32_to_u32(q1)));
+                    float r2_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(fabsf(q0), fabsf(q1)) * damping, s_tot ^ f32_to_u32(q2)));
+
+                    R3[l][0] = pack_bf16x2(f32_to_bf16_rne(r0_f), f32_to_bf16_rne(r1_f));
+                    R3[l][1] = static_cast<uint32_t>(f32_to_bf16_rne(r2_f));
+
+                    smem_L[v0] = f32_to_bf16_rne(q0 + r0_f);
+                    smem_L[v1] = f32_to_bf16_rne(q1 + r1_f);
+                    smem_L[v2] = f32_to_bf16_rne(q2 + r2_f);
+                    __syncthreads();
+                }
+
+                uint32_t unsat = 0u;
+                #pragma unroll
+                for (int l = 0; l < NUM_DEG6_LAYERS; ++l) {
+                    uint16_t p = smem_L[DEG6_LAYERS[l][0].col_base + ((tid + DEG6_LAYERS[l][0].shift) & 127)]
+                               ^ smem_L[DEG6_LAYERS[l][1].col_base + ((tid + DEG6_LAYERS[l][1].shift) & 127)]
+                               ^ smem_L[DEG6_LAYERS[l][2].col_base + ((tid + DEG6_LAYERS[l][2].shift) & 127)]
+                               ^ smem_L[DEG6_LAYERS[l][3].col_base + ((tid + DEG6_LAYERS[l][3].shift) & 127)]
+                               ^ smem_L[DEG6_LAYERS[l][4].col_base + ((tid + DEG6_LAYERS[l][4].shift) & 127)]
+                               ^ smem_L[DEG6_LAYERS[l][5].col_base + ((tid + DEG6_LAYERS[l][5].shift) & 127)];
+                    unsat |= (p & 0x8000u);
+                }
+                #pragma unroll
+                for (int l = 0; l < NUM_DEG3_LAYERS; ++l) {
+                    uint16_t p = smem_L[DEG3_LAYERS[l][0].col_base + ((tid + DEG3_LAYERS[l][0].shift) & 127)]
+                               ^ smem_L[DEG3_LAYERS[l][1].col_base + ((tid + DEG3_LAYERS[l][1].shift) & 127)]
+                               ^ smem_L[DEG3_LAYERS[l][2].col_base + ((tid + DEG3_LAYERS[l][2].shift) & 127)];
+                    unsat |= (p & 0x8000u);
+                }
+
+                if (__syncthreads_or(unsat != 0u) == 0) {
+                    iters_used = iter + 1;
+                    converged = true;
+                    break;
+                }
+            }
+
+            uint32_t my_be = 0u;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                my_be += (smem_L[k * 128 + tid] >> 15) & 1u;
+            }
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                my_be += __shfl_down_sync(0xFFFFFFFFu, my_be, offset);
+            }
+            __shared__ uint32_t s_warp_be[4];
+            if ((tid & 31) == 0) s_warp_be[tid >> 5] = my_be;
+            __syncthreads();
+
+            if (is_verify) {
+                uint16_t* dst = verify_llrs + cw_id * N_VNODES;
+                #pragma unroll
+                for (int k = 0; k < 20; ++k) {
+                    dst[k * 128 + tid] = smem_L[k * 128 + tid];
+                }
+                if (tid == 0) {
+                    uint32_t cw_be = s_warp_be[0] + s_warp_be[1] + s_warp_be[2] + s_warp_be[3];
+                    verify_iters[cw_id] = iters_used;
+                    verify_be[cw_id]    = cw_be;
+                    verify_fe[cw_id]    = (!converged || cw_be > 0) ? 1u : 0u;
+                }
+                return;
+            }
+
+            if (tid == 0) {
+                uint32_t cw_be = s_warp_be[0] + s_warp_be[1] + s_warp_be[2] + s_warp_be[3];
+                local_blocks += 1;
+                local_iters  += iters_used;
+                if (!converged || cw_be > 0) {
+                    local_fe += 1;
+                    local_be += cw_be;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0 && local_blocks > 0) {
+            atomicAdd(&counters->blocks_done, static_cast<unsigned long long>(local_blocks));
+            atomicAdd(&counters->total_iters, static_cast<unsigned long long>(local_iters));
+            if (local_fe > 0) {
+                atomicAdd(&counters->total_fe, static_cast<unsigned long long>(local_fe));
+                atomicAdd(&counters->total_be, static_cast<unsigned long long>(local_be));
+            }
+        }
+        if (is_verify) return;
+    }
+}
+
+// ============================================================================
+// KERNEL 2: Pure IEEE FP32 (10.24 KB SMEM + 60 float R regs, 1 CW / Block)
+// ============================================================================
+__global__ void __launch_bounds__(128, 4)
+ldpc_ar4ja_fp32_kernel(
+    float mu_llr,
+    float sigma_llr,
+    float damping,
+    uint32_t max_iter,
+    uint64_t max_blocks,
+    uint64_t min_fe,
+    uint64_t global_seed,
+    SimCounters* __restrict__ counters,
+    float* __restrict__ verify_llrs,
+    uint32_t* __restrict__ verify_iters,
+    uint32_t* __restrict__ verify_fe,
+    uint32_t* __restrict__ verify_be
+) {
+    __shared__ float smem_L[N_VNODES];
+
+    const int tid = threadIdx.x;
+    const bool is_verify = (verify_llrs != nullptr);
+    const uint32_t seed_lo = static_cast<uint32_t>(global_seed & 0xFFFFFFFFull);
+    const uint32_t seed_hi = static_cast<uint32_t>(global_seed >> 32);
+
+    while (true) {
+        uint64_t cw_start = 0;
+        uint64_t cw_end   = 0;
+
+        if (is_verify) {
+            cw_start = blockIdx.x;
+            cw_end   = cw_start + 1;
+        } else {
+            __shared__ uint64_t s_cw_base;
+            __shared__ int s_stop;
+            if (tid == 0) {
+                unsigned long long cur_fe = atomicAdd(&counters->total_fe, 0ull);
+                if (cur_fe >= min_fe) {
+                    s_stop = 1;
+                } else {
+                    constexpr unsigned long long CHUNK = 16ull;
+                    unsigned long long base = atomicAdd(&counters->blocks_claimed, CHUNK);
+                    if (base >= max_blocks) {
+                        s_stop = 1;
+                    } else {
+                        s_cw_base = base;
+                        s_stop = 0;
+                    }
+                }
+            }
+            __syncthreads();
+            if (s_stop) return;
+            cw_start = s_cw_base;
+            cw_end   = (cw_start + 16ull < max_blocks) ? (cw_start + 16ull) : max_blocks;
+        }
+
+        uint32_t local_blocks = 0;
+        uint32_t local_fe     = 0;
+        uint32_t local_be     = 0;
+        uint32_t local_iters  = 0;
+
+        for (uint64_t cw_id = cw_start; cw_id < cw_end; ++cw_id) {
+            if (!is_verify && (cw_id > cw_start)) {
+                __shared__ int s_early_fe;
+                if (tid == 0) {
+                    s_early_fe = (atomicAdd(&counters->total_fe, 0ull) >= min_fe) ? 1 : 0;
+                }
+                __syncthreads();
+                if (s_early_fe) break;
+            }
+
+            if (is_verify) {
+                const float* src = verify_llrs + cw_id * N_VNODES;
+                #pragma unroll
+                for (int k = 0; k < 20; ++k) {
+                    smem_L[k * 128 + tid] = src[k * 128 + tid];
+                }
+            } else {
+                const uint32_t cw_lo = static_cast<uint32_t>(cw_id & 0xFFFFFFFFull);
+                const uint32_t cw_hi = static_cast<uint32_t>(cw_id >> 32);
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    Uint4x32 rnd = philox4x32_10(cw_lo, cw_hi, static_cast<uint32_t>(tid),
+                                                 static_cast<uint32_t>(b), seed_lo, seed_hi);
+                    float g0, g1, g2, g3;
+                    box_muller_pair(rnd.x, rnd.y, g0, g1);
+                    box_muller_pair(rnd.z, rnd.w, g2, g3);
+                    smem_L[(b * 4 + 0) * 128 + tid] = mu_llr + sigma_llr * g0;
+                    smem_L[(b * 4 + 1) * 128 + tid] = mu_llr + sigma_llr * g1;
+                    smem_L[(b * 4 + 2) * 128 + tid] = mu_llr + sigma_llr * g2;
+                    smem_L[(b * 4 + 3) * 128 + tid] = mu_llr + sigma_llr * g3;
+                }
+                #pragma unroll
+                for (int p = 16; p < 20; ++p) {
+                    smem_L[p * 128 + tid] = 0.0f;
+                }
+            }
+            __syncthreads();
+
+            float R6[NUM_DEG6_LAYERS][6];
+            float R3[NUM_DEG3_LAYERS][3];
+
+            uint32_t iters_used = max_iter;
+            bool converged = false;
+
+            for (uint32_t iter = 0; iter < max_iter; ++iter) {
+                #pragma unroll
+                for (int l = 0; l < NUM_DEG6_LAYERS; ++l) {
+                    const int v0 = DEG6_LAYERS[l][0].col_base + ((tid + DEG6_LAYERS[l][0].shift) & 127);
+                    const int v1 = DEG6_LAYERS[l][1].col_base + ((tid + DEG6_LAYERS[l][1].shift) & 127);
+                    const int v2 = DEG6_LAYERS[l][2].col_base + ((tid + DEG6_LAYERS[l][2].shift) & 127);
+                    const int v3 = DEG6_LAYERS[l][3].col_base + ((tid + DEG6_LAYERS[l][3].shift) & 127);
+                    const int v4 = DEG6_LAYERS[l][4].col_base + ((tid + DEG6_LAYERS[l][4].shift) & 127);
+                    const int v5 = DEG6_LAYERS[l][5].col_base + ((tid + DEG6_LAYERS[l][5].shift) & 127);
+
+                    float q0 = smem_L[v0];
+                    float q1 = smem_L[v1];
+                    float q2 = smem_L[v2];
+                    float q3 = smem_L[v3];
+                    float q4 = smem_L[v4];
+                    float q5 = smem_L[v5];
+
+                    if (iter > 0) {
+                        q0 -= R6[l][0];
+                        q1 -= R6[l][1];
+                        q2 -= R6[l][2];
+                        q3 -= R6[l][3];
+                        q4 -= R6[l][4];
+                        q5 -= R6[l][5];
+                    }
+
+                    uint32_t s_tot = (f32_to_u32(q0) ^ f32_to_u32(q3))
+                                   ^ (f32_to_u32(q1) ^ f32_to_u32(q4))
+                                   ^ (f32_to_u32(q2) ^ f32_to_u32(q5));
+
+                    float m03 = amin_star_f32(fabsf(q0), fabsf(q3));
+                    float m14 = amin_star_f32(fabsf(q1), fabsf(q4));
+                    float m25 = amin_star_f32(fabsf(q2), fabsf(q5));
+
+                    float m_oth0 = amin_star_f32(m14, m25);
+                    float r0_f = copysign_xor_f32(amin_star_f32(m_oth0, fabsf(q3)) * damping, s_tot ^ f32_to_u32(q0));
+                    float r3_f = copysign_xor_f32(amin_star_f32(m_oth0, fabsf(q0)) * damping, s_tot ^ f32_to_u32(q3));
+
+                    float m_oth1 = amin_star_f32(m03, m25);
+                    float r1_f = copysign_xor_f32(amin_star_f32(m_oth1, fabsf(q4)) * damping, s_tot ^ f32_to_u32(q1));
+                    float r4_f = copysign_xor_f32(amin_star_f32(m_oth1, fabsf(q1)) * damping, s_tot ^ f32_to_u32(q4));
+
+                    float m_oth2 = amin_star_f32(m03, m14);
+                    float r2_f = copysign_xor_f32(amin_star_f32(m_oth2, fabsf(q5)) * damping, s_tot ^ f32_to_u32(q2));
+                    float r5_f = copysign_xor_f32(amin_star_f32(m_oth2, fabsf(q2)) * damping, s_tot ^ f32_to_u32(q5));
+
+                    R6[l][0] = r0_f; R6[l][1] = r1_f; R6[l][2] = r2_f;
+                    R6[l][3] = r3_f; R6[l][4] = r4_f; R6[l][5] = r5_f;
+
+                    smem_L[v0] = q0 + r0_f;
+                    smem_L[v1] = q1 + r1_f;
+                    smem_L[v2] = q2 + r2_f;
+                    smem_L[v3] = q3 + r3_f;
+                    smem_L[v4] = q4 + r4_f;
+                    smem_L[v5] = q5 + r5_f;
+                    __syncthreads();
+                }
+
+                #pragma unroll
+                for (int l = 0; l < NUM_DEG3_LAYERS; ++l) {
+                    const int v0 = DEG3_LAYERS[l][0].col_base + ((tid + DEG3_LAYERS[l][0].shift) & 127);
+                    const int v1 = DEG3_LAYERS[l][1].col_base + ((tid + DEG3_LAYERS[l][1].shift) & 127);
+                    const int v2 = DEG3_LAYERS[l][2].col_base + ((tid + DEG3_LAYERS[l][2].shift) & 127);
+
+                    float q0 = smem_L[v0];
+                    float q1 = smem_L[v1];
+                    float q2 = smem_L[v2];
+
+                    if (iter > 0) {
+                        q0 -= R3[l][0];
+                        q1 -= R3[l][1];
+                        q2 -= R3[l][2];
+                    }
+
+                    uint32_t s_tot = f32_to_u32(q0) ^ f32_to_u32(q1) ^ f32_to_u32(q2);
+
+                    float r0_f = copysign_xor_f32(amin_star_f32(fabsf(q1), fabsf(q2)) * damping, s_tot ^ f32_to_u32(q0));
+                    float r1_f = copysign_xor_f32(amin_star_f32(fabsf(q0), fabsf(q2)) * damping, s_tot ^ f32_to_u32(q1));
+                    float r2_f = copysign_xor_f32(amin_star_f32(fabsf(q0), fabsf(q1)) * damping, s_tot ^ f32_to_u32(q2));
+
+                    R3[l][0] = r0_f; R3[l][1] = r1_f; R3[l][2] = r2_f;
+
+                    smem_L[v0] = q0 + r0_f;
+                    smem_L[v1] = q1 + r1_f;
+                    smem_L[v2] = q2 + r2_f;
+                    __syncthreads();
+                }
+
+                uint32_t unsat = 0u;
+                #pragma unroll
+                for (int l = 0; l < NUM_DEG6_LAYERS; ++l) {
+                    uint32_t p = f32_to_u32(smem_L[DEG6_LAYERS[l][0].col_base + ((tid + DEG6_LAYERS[l][0].shift) & 127)])
+                               ^ f32_to_u32(smem_L[DEG6_LAYERS[l][1].col_base + ((tid + DEG6_LAYERS[l][1].shift) & 127)])
+                               ^ f32_to_u32(smem_L[DEG6_LAYERS[l][2].col_base + ((tid + DEG6_LAYERS[l][2].shift) & 127)])
+                               ^ f32_to_u32(smem_L[DEG6_LAYERS[l][3].col_base + ((tid + DEG6_LAYERS[l][3].shift) & 127)])
+                               ^ f32_to_u32(smem_L[DEG6_LAYERS[l][4].col_base + ((tid + DEG6_LAYERS[l][4].shift) & 127)])
+                               ^ f32_to_u32(smem_L[DEG6_LAYERS[l][5].col_base + ((tid + DEG6_LAYERS[l][5].shift) & 127)]);
+                    unsat |= (p & 0x80000000u);
+                }
+                #pragma unroll
+                for (int l = 0; l < NUM_DEG3_LAYERS; ++l) {
+                    uint32_t p = f32_to_u32(smem_L[DEG3_LAYERS[l][0].col_base + ((tid + DEG3_LAYERS[l][0].shift) & 127)])
+                               ^ f32_to_u32(smem_L[DEG3_LAYERS[l][1].col_base + ((tid + DEG3_LAYERS[l][1].shift) & 127)])
+                               ^ f32_to_u32(smem_L[DEG3_LAYERS[l][2].col_base + ((tid + DEG3_LAYERS[l][2].shift) & 127)]);
+                    unsat |= (p & 0x80000000u);
+                }
+
+                if (__syncthreads_or(unsat != 0u) == 0) {
+                    iters_used = iter + 1;
+                    converged = true;
+                    break;
+                }
+            }
+
+            uint32_t my_be = 0u;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                my_be += (f32_to_u32(smem_L[k * 128 + tid]) >> 31) & 1u;
+            }
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                my_be += __shfl_down_sync(0xFFFFFFFFu, my_be, offset);
+            }
+            __shared__ uint32_t s_warp_be[4];
+            if ((tid & 31) == 0) s_warp_be[tid >> 5] = my_be;
+            __syncthreads();
+
+            if (is_verify) {
+                float* dst = verify_llrs + cw_id * N_VNODES;
+                #pragma unroll
+                for (int k = 0; k < 20; ++k) {
+                    dst[k * 128 + tid] = smem_L[k * 128 + tid];
+                }
+                if (tid == 0) {
+                    uint32_t cw_be = s_warp_be[0] + s_warp_be[1] + s_warp_be[2] + s_warp_be[3];
+                    verify_iters[cw_id] = iters_used;
+                    verify_be[cw_id]    = cw_be;
+                    verify_fe[cw_id]    = (!converged || cw_be > 0) ? 1u : 0u;
+                }
+                return;
+            }
+
+            if (tid == 0) {
+                uint32_t cw_be = s_warp_be[0] + s_warp_be[1] + s_warp_be[2] + s_warp_be[3];
+                local_blocks += 1;
+                local_iters  += iters_used;
+                if (!converged || cw_be > 0) {
+                    local_fe += 1;
+                    local_be += cw_be;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0 && local_blocks > 0) {
+            atomicAdd(&counters->blocks_done, static_cast<unsigned long long>(local_blocks));
+            atomicAdd(&counters->total_iters, static_cast<unsigned long long>(local_iters));
+            if (local_fe > 0) {
+                atomicAdd(&counters->total_fe, static_cast<unsigned long long>(local_fe));
+                atomicAdd(&counters->total_be, static_cast<unsigned long long>(local_be));
+            }
+        }
+        if (is_verify) return;
+    }
+}
+
+// ============================================================================
+// KERNEL 3: Packed __half2 2-CW Native SIMD (10.24 KB SMEM + 60 __half2 regs)
+// 2 independent codewords processed simultaneously per 128-thread block with
+// per-lane convergence latching (zero post-convergence error measurement).
+// ============================================================================
+__global__ void __launch_bounds__(128, 4)
+ldpc_ar4ja_fp16x2_kernel(
+    float mu_llr,
+    float sigma_llr,
+    float damping,
+    uint32_t max_iter,
+    uint64_t max_blocks,
+    uint64_t min_fe,
+    uint64_t global_seed,
+    SimCounters* __restrict__ counters
+) {
+    __shared__ __half2 smem_L[N_VNODES];
+
+    const int tid = threadIdx.x;
+    const uint32_t seed_lo = static_cast<uint32_t>(global_seed & 0xFFFFFFFFull);
+    const uint32_t seed_hi = static_cast<uint32_t>(global_seed >> 32);
+    const __half2 h_damp   = __float2half2_rn(damping);
+    const __half2 h_zero   = __float2half2_rn(0.0f);
+
+    while (true) {
+        __shared__ uint64_t s_cw_base;
+        __shared__ int s_stop;
+        if (tid == 0) {
+            unsigned long long cur_fe = atomicAdd(&counters->total_fe, 0ull);
+            if (cur_fe >= min_fe) {
+                s_stop = 1;
+            } else {
+                constexpr unsigned long long CHUNK = 32ull;
+                unsigned long long base = atomicAdd(&counters->blocks_claimed, CHUNK);
+                if (base >= max_blocks) {
+                    s_stop = 1;
+                } else {
+                    s_cw_base = base;
+                    s_stop = 0;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_stop) return;
+
+        uint64_t cw_start = s_cw_base;
+        uint64_t cw_end   = (cw_start + 32ull < max_blocks) ? (cw_start + 32ull) : max_blocks;
+
+        uint32_t local_blocks = 0;
+        uint32_t local_fe     = 0;
+        uint32_t local_be     = 0;
+        uint32_t local_iters  = 0;
+
+        for (uint64_t cw_id = cw_start; cw_id < cw_end; cw_id += 2) {
+            if (cw_id > cw_start) {
+                __shared__ int s_early_fe;
+                if (tid == 0) {
+                    s_early_fe = (atomicAdd(&counters->total_fe, 0ull) >= min_fe) ? 1 : 0;
+                }
+                __syncthreads();
+                if (s_early_fe) break;
+            }
+
+            const bool has_cw1 = (cw_id + 1 < cw_end);
+            const uint32_t cw0_lo = static_cast<uint32_t>(cw_id & 0xFFFFFFFFull);
+            const uint32_t cw0_hi = static_cast<uint32_t>(cw_id >> 32);
+            const uint32_t cw1_lo = static_cast<uint32_t>((cw_id + 1) & 0xFFFFFFFFull);
+            const uint32_t cw1_hi = static_cast<uint32_t>((cw_id + 1) >> 32);
+
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                Uint4x32 r0 = philox4x32_10(cw0_lo, cw0_hi, static_cast<uint32_t>(tid),
+                                            static_cast<uint32_t>(b), seed_lo, seed_hi);
+                Uint4x32 r1 = philox4x32_10(cw1_lo, cw1_hi, static_cast<uint32_t>(tid),
+                                            static_cast<uint32_t>(b), seed_lo, seed_hi);
+                float a0, a1, a2, a3, b0, b1, b2, b3;
+                box_muller_pair(r0.x, r0.y, a0, a1);
+                box_muller_pair(r0.z, r0.w, a2, a3);
+                box_muller_pair(r1.x, r1.y, b0, b1);
+                box_muller_pair(r1.z, r1.w, b2, b3);
+                smem_L[(b * 4 + 0) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a0, mu_llr + sigma_llr * b0);
+                smem_L[(b * 4 + 1) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a1, mu_llr + sigma_llr * b1);
+                smem_L[(b * 4 + 2) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a2, mu_llr + sigma_llr * b2);
+                smem_L[(b * 4 + 3) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a3, mu_llr + sigma_llr * b3);
+            }
+            #pragma unroll
+            for (int p = 16; p < 20; ++p) {
+                smem_L[p * 128 + tid] = h_zero;
+            }
+            __syncthreads();
+
+            __half2 R6[NUM_DEG6_LAYERS][6];
+            __half2 R3[NUM_DEG3_LAYERS][3];
+
+            uint32_t active_mask = has_cw1 ? 3u : 1u;
+            uint32_t iters_cw0 = max_iter, iters_cw1 = max_iter;
+            uint32_t be_cw0 = 0u, be_cw1 = 0u;
+            bool conv_cw0 = false, conv_cw1 = false;
+
+            for (uint32_t iter = 0; iter < max_iter; ++iter) {
+                #pragma unroll
+                for (int l = 0; l < NUM_DEG6_LAYERS; ++l) {
+                    const int v0 = DEG6_LAYERS[l][0].col_base + ((tid + DEG6_LAYERS[l][0].shift) & 127);
+                    const int v1 = DEG6_LAYERS[l][1].col_base + ((tid + DEG6_LAYERS[l][1].shift) & 127);
+                    const int v2 = DEG6_LAYERS[l][2].col_base + ((tid + DEG6_LAYERS[l][2].shift) & 127);
+                    const int v3 = DEG6_LAYERS[l][3].col_base + ((tid + DEG6_LAYERS[l][3].shift) & 127);
+                    const int v4 = DEG6_LAYERS[l][4].col_base + ((tid + DEG6_LAYERS[l][4].shift) & 127);
+                    const int v5 = DEG6_LAYERS[l][5].col_base + ((tid + DEG6_LAYERS[l][5].shift) & 127);
+
+                    __half2 q0 = smem_L[v0];
+                    __half2 q1 = smem_L[v1];
+                    __half2 q2 = smem_L[v2];
+                    __half2 q3 = smem_L[v3];
+                    __half2 q4 = smem_L[v4];
+                    __half2 q5 = smem_L[v5];
+
+                    if (iter > 0) {
+                        q0 = __hsub2(q0, R6[l][0]);
+                        q1 = __hsub2(q1, R6[l][1]);
+                        q2 = __hsub2(q2, R6[l][2]);
+                        q3 = __hsub2(q3, R6[l][3]);
+                        q4 = __hsub2(q4, R6[l][4]);
+                        q5 = __hsub2(q5, R6[l][5]);
+                    }
+
+                    uint32_t s_tot = (h2_to_u32(q0) ^ h2_to_u32(q3))
+                                   ^ (h2_to_u32(q1) ^ h2_to_u32(q4))
+                                   ^ (h2_to_u32(q2) ^ h2_to_u32(q5));
+
+                    __half2 m03 = amin_star_h2(__habs2(q0), __habs2(q3));
+                    __half2 m14 = amin_star_h2(__habs2(q1), __habs2(q4));
+                    __half2 m25 = amin_star_h2(__habs2(q2), __habs2(q5));
+
+                    __half2 m_oth0 = amin_star_h2(m14, m25);
+                    __half2 r0_h = copysign_xor_h2(__hmul2(amin_star_h2(m_oth0, __habs2(q3)), h_damp), s_tot ^ h2_to_u32(q0));
+                    __half2 r3_h = copysign_xor_h2(__hmul2(amin_star_h2(m_oth0, __habs2(q0)), h_damp), s_tot ^ h2_to_u32(q3));
+
+                    __half2 m_oth1 = amin_star_h2(m03, m25);
+                    __half2 r1_h = copysign_xor_h2(__hmul2(amin_star_h2(m_oth1, __habs2(q4)), h_damp), s_tot ^ h2_to_u32(q1));
+                    __half2 r4_h = copysign_xor_h2(__hmul2(amin_star_h2(m_oth1, __habs2(q1)), h_damp), s_tot ^ h2_to_u32(q4));
+
+                    __half2 m_oth2 = amin_star_h2(m03, m14);
+                    __half2 r2_h = copysign_xor_h2(__hmul2(amin_star_h2(m_oth2, __habs2(q5)), h_damp), s_tot ^ h2_to_u32(q2));
+                    __half2 r5_h = copysign_xor_h2(__hmul2(amin_star_h2(m_oth2, __habs2(q2)), h_damp), s_tot ^ h2_to_u32(q5));
+
+                    R6[l][0] = r0_h; R6[l][1] = r1_h; R6[l][2] = r2_h;
+                    R6[l][3] = r3_h; R6[l][4] = r4_h; R6[l][5] = r5_h;
+
+                    smem_L[v0] = __hadd2(q0, r0_h);
+                    smem_L[v1] = __hadd2(q1, r1_h);
+                    smem_L[v2] = __hadd2(q2, r2_h);
+                    smem_L[v3] = __hadd2(q3, r3_h);
+                    smem_L[v4] = __hadd2(q4, r4_h);
+                    smem_L[v5] = __hadd2(q5, r5_h);
+                    __syncthreads();
+                }
+
+                #pragma unroll
+                for (int l = 0; l < NUM_DEG3_LAYERS; ++l) {
+                    const int v0 = DEG3_LAYERS[l][0].col_base + ((tid + DEG3_LAYERS[l][0].shift) & 127);
+                    const int v1 = DEG3_LAYERS[l][1].col_base + ((tid + DEG3_LAYERS[l][1].shift) & 127);
+                    const int v2 = DEG3_LAYERS[l][2].col_base + ((tid + DEG3_LAYERS[l][2].shift) & 127);
+
+                    __half2 q0 = smem_L[v0];
+                    __half2 q1 = smem_L[v1];
+                    __half2 q2 = smem_L[v2];
+
+                    if (iter > 0) {
+                        q0 = __hsub2(q0, R3[l][0]);
+                        q1 = __hsub2(q1, R3[l][1]);
+                        q2 = __hsub2(q2, R3[l][2]);
+                    }
+
+                    uint32_t s_tot = h2_to_u32(q0) ^ h2_to_u32(q1) ^ h2_to_u32(q2);
+
+                    __half2 r0_h = copysign_xor_h2(__hmul2(amin_star_h2(__habs2(q1), __habs2(q2)), h_damp), s_tot ^ h2_to_u32(q0));
+                    __half2 r1_h = copysign_xor_h2(__hmul2(amin_star_h2(__habs2(q0), __habs2(q2)), h_damp), s_tot ^ h2_to_u32(q1));
+                    __half2 r2_h = copysign_xor_h2(__hmul2(amin_star_h2(__habs2(q0), __habs2(q1)), h_damp), s_tot ^ h2_to_u32(q2));
+
+                    R3[l][0] = r0_h; R3[l][1] = r1_h; R3[l][2] = r2_h;
+
+                    smem_L[v0] = __hadd2(q0, r0_h);
+                    smem_L[v1] = __hadd2(q1, r1_h);
+                    smem_L[v2] = __hadd2(q2, r2_h);
+                    __syncthreads();
+                }
+
+                uint32_t unsat_both = 0u;
+                #pragma unroll
+                for (int l = 0; l < NUM_DEG6_LAYERS; ++l) {
+                    uint32_t p = h2_to_u32(smem_L[DEG6_LAYERS[l][0].col_base + ((tid + DEG6_LAYERS[l][0].shift) & 127)])
+                               ^ h2_to_u32(smem_L[DEG6_LAYERS[l][1].col_base + ((tid + DEG6_LAYERS[l][1].shift) & 127)])
+                               ^ h2_to_u32(smem_L[DEG6_LAYERS[l][2].col_base + ((tid + DEG6_LAYERS[l][2].shift) & 127)])
+                               ^ h2_to_u32(smem_L[DEG6_LAYERS[l][3].col_base + ((tid + DEG6_LAYERS[l][3].shift) & 127)])
+                               ^ h2_to_u32(smem_L[DEG6_LAYERS[l][4].col_base + ((tid + DEG6_LAYERS[l][4].shift) & 127)])
+                               ^ h2_to_u32(smem_L[DEG6_LAYERS[l][5].col_base + ((tid + DEG6_LAYERS[l][5].shift) & 127)]);
+                    unsat_both |= (p & 0x80008000u);
+                }
+                #pragma unroll
+                for (int l = 0; l < NUM_DEG3_LAYERS; ++l) {
+                    uint32_t p = h2_to_u32(smem_L[DEG3_LAYERS[l][0].col_base + ((tid + DEG3_LAYERS[l][0].shift) & 127)])
+                               ^ h2_to_u32(smem_L[DEG3_LAYERS[l][1].col_base + ((tid + DEG3_LAYERS[l][1].shift) & 127)])
+                               ^ h2_to_u32(smem_L[DEG3_LAYERS[l][2].col_base + ((tid + DEG3_LAYERS[l][2].shift) & 127)]);
+                    unsat_both |= (p & 0x80008000u);
+                }
+
+                if ((active_mask & 1u) && (__syncthreads_or((unsat_both & 0x00008000u) != 0u) == 0)) {
+                    uint32_t my_be = 0u;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) my_be += (h2_to_u32(smem_L[k * 128 + tid]) >> 15) & 1u;
+                    for (int off = 16; off > 0; off >>= 1) my_be += __shfl_down_sync(0xFFFFFFFFu, my_be, off);
+                    __shared__ uint32_t s_w0[4];
+                    if ((tid & 31) == 0) s_w0[tid >> 5] = my_be;
+                    __syncthreads();
+                    if (tid == 0) be_cw0 = s_w0[0] + s_w0[1] + s_w0[2] + s_w0[3];
+                    iters_cw0 = iter + 1;
+                    conv_cw0 = true;
+                    active_mask &= ~1u;
+                }
+                if ((active_mask & 2u) && (__syncthreads_or((unsat_both & 0x80000000u) != 0u) == 0)) {
+                    uint32_t my_be = 0u;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) my_be += (h2_to_u32(smem_L[k * 128 + tid]) >> 31) & 1u;
+                    for (int off = 16; off > 0; off >>= 1) my_be += __shfl_down_sync(0xFFFFFFFFu, my_be, off);
+                    __shared__ uint32_t s_w1[4];
+                    if ((tid & 31) == 0) s_w1[tid >> 5] = my_be;
+                    __syncthreads();
+                    if (tid == 0) be_cw1 = s_w1[0] + s_w1[1] + s_w1[2] + s_w1[3];
+                    iters_cw1 = iter + 1;
+                    conv_cw1 = true;
+                    active_mask &= ~2u;
+                }
+                if (active_mask == 0u) break;
+            }
+
+            if (active_mask & 1u) {
+                uint32_t my_be = 0u;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) my_be += (h2_to_u32(smem_L[k * 128 + tid]) >> 15) & 1u;
+                for (int off = 16; off > 0; off >>= 1) my_be += __shfl_down_sync(0xFFFFFFFFu, my_be, off);
+                __shared__ uint32_t s_w0[4];
+                if ((tid & 31) == 0) s_w0[tid >> 5] = my_be;
+                __syncthreads();
+                if (tid == 0) be_cw0 = s_w0[0] + s_w0[1] + s_w0[2] + s_w0[3];
+            }
+            if (active_mask & 2u) {
+                uint32_t my_be = 0u;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) my_be += (h2_to_u32(smem_L[k * 128 + tid]) >> 31) & 1u;
+                for (int off = 16; off > 0; off >>= 1) my_be += __shfl_down_sync(0xFFFFFFFFu, my_be, off);
+                __shared__ uint32_t s_w1[4];
+                if ((tid & 31) == 0) s_w1[tid >> 5] = my_be;
+                __syncthreads();
+                if (tid == 0) be_cw1 = s_w1[0] + s_w1[1] + s_w1[2] + s_w1[3];
+            }
+
+            if (tid == 0) {
+                local_blocks += 1;
+                local_iters  += iters_cw0;
+                if (!conv_cw0 || be_cw0 > 0) { local_fe += 1; local_be += be_cw0; }
+                if (has_cw1) {
+                    local_blocks += 1;
+                    local_iters  += iters_cw1;
+                    if (!conv_cw1 || be_cw1 > 0) { local_fe += 1; local_be += be_cw1; }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0 && local_blocks > 0) {
+            atomicAdd(&counters->blocks_done, static_cast<unsigned long long>(local_blocks));
+            atomicAdd(&counters->total_iters, static_cast<unsigned long long>(local_iters));
+            if (local_fe > 0) {
+                atomicAdd(&counters->total_fe, static_cast<unsigned long long>(local_fe));
+                atomicAdd(&counters->total_be, static_cast<unsigned long long>(local_be));
+            }
+        }
+    }
+}
+
+// ============================================================================
+// GOLDEN CPU REFERENCE DECODER (for --verify Gatekeeper)
+// ============================================================================
+struct CpuResult {
+    uint32_t iters;
+    uint32_t fe;
+    uint32_t be;
+};
+
+static CpuResult decode_cpu_bf16(std::vector<uint16_t>& L, uint32_t max_iter, float damping) {
+    uint16_t R6[NUM_DEG6_LAYERS][Z_CIRC][6];
+    uint16_t R3[NUM_DEG3_LAYERS][Z_CIRC][3];
+    std::memset(R6, 0, sizeof(R6));
+    std::memset(R3, 0, sizeof(R3));
+
+    uint32_t iters_used = max_iter;
+    bool converged = false;
+
+    for (uint32_t iter = 0; iter < max_iter; ++iter) {
+        for (int l = 0; l < NUM_DEG6_LAYERS; ++l) {
+            for (int c = 0; c < Z_CIRC; ++c) {
+                int v[6];
+                float q[6];
+                for (int d = 0; d < 6; ++d) {
+                    v[d] = DEG6_LAYERS[l][d].col_base + ((c + DEG6_LAYERS[l][d].shift) & 127);
+                    q[d] = bf16_to_f32(L[v[d]]);
+                    if (iter > 0) q[d] = round_bf16_f32(q[d] - bf16_to_f32(R6[l][c][d]));
+                }
+                uint32_t s_tot = (f32_to_u32(q[0]) ^ f32_to_u32(q[3]))
+                               ^ (f32_to_u32(q[1]) ^ f32_to_u32(q[4]))
+                               ^ (f32_to_u32(q[2]) ^ f32_to_u32(q[5]));
+                float m03 = amin_star_f32(std::fabs(q[0]), std::fabs(q[3]));
+                float m14 = amin_star_f32(std::fabs(q[1]), std::fabs(q[4]));
+                float m25 = amin_star_f32(std::fabs(q[2]), std::fabs(q[5]));
+
+                float m_oth0 = amin_star_f32(m14, m25);
+                float r[6];
+                r[0] = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth0, std::fabs(q[3])) * damping, s_tot ^ f32_to_u32(q[0])));
+                r[3] = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth0, std::fabs(q[0])) * damping, s_tot ^ f32_to_u32(q[3])));
+
+                float m_oth1 = amin_star_f32(m03, m25);
+                r[1] = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth1, std::fabs(q[4])) * damping, s_tot ^ f32_to_u32(q[1])));
+                r[4] = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth1, std::fabs(q[1])) * damping, s_tot ^ f32_to_u32(q[4])));
+
+                float m_oth2 = amin_star_f32(m03, m14);
+                r[2] = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth2, std::fabs(q[5])) * damping, s_tot ^ f32_to_u32(q[2])));
+                r[5] = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth2, std::fabs(q[2])) * damping, s_tot ^ f32_to_u32(q[5])));
+
+                for (int d = 0; d < 6; ++d) {
+                    R6[l][c][d] = f32_to_bf16_rne(r[d]);
+                    L[v[d]]     = f32_to_bf16_rne(q[d] + r[d]);
+                }
+            }
+        }
+        for (int l = 0; l < NUM_DEG3_LAYERS; ++l) {
+            for (int c = 0; c < Z_CIRC; ++c) {
+                int v[3];
+                float q[3];
+                for (int d = 0; d < 3; ++d) {
+                    v[d] = DEG3_LAYERS[l][d].col_base + ((c + DEG3_LAYERS[l][d].shift) & 127);
+                    q[d] = bf16_to_f32(L[v[d]]);
+                    if (iter > 0) q[d] = round_bf16_f32(q[d] - bf16_to_f32(R3[l][c][d]));
+                }
+                uint32_t s_tot = f32_to_u32(q[0]) ^ f32_to_u32(q[1]) ^ f32_to_u32(q[2]);
+                float r[3];
+                r[0] = round_bf16_f32(copysign_xor_f32(amin_star_f32(std::fabs(q[1]), std::fabs(q[2])) * damping, s_tot ^ f32_to_u32(q[0])));
+                r[1] = round_bf16_f32(copysign_xor_f32(amin_star_f32(std::fabs(q[0]), std::fabs(q[2])) * damping, s_tot ^ f32_to_u32(q[1])));
+                r[2] = round_bf16_f32(copysign_xor_f32(amin_star_f32(std::fabs(q[0]), std::fabs(q[1])) * damping, s_tot ^ f32_to_u32(q[2])));
+                for (int d = 0; d < 3; ++d) {
+                    R3[l][c][d] = f32_to_bf16_rne(r[d]);
+                    L[v[d]]     = f32_to_bf16_rne(q[d] + r[d]);
+                }
+            }
+        }
+        bool ok = true;
+        for (int l = 0; l < NUM_DEG6_LAYERS && ok; ++l) {
+            for (int c = 0; c < Z_CIRC; ++c) {
+                uint16_t p = 0;
+                for (int d = 0; d < 6; ++d)
+                    p ^= L[DEG6_LAYERS[l][d].col_base + ((c + DEG6_LAYERS[l][d].shift) & 127)];
+                if (p & 0x8000u) { ok = false; break; }
+            }
+        }
+        for (int l = 0; l < NUM_DEG3_LAYERS && ok; ++l) {
+            for (int c = 0; c < Z_CIRC; ++c) {
+                uint16_t p = 0;
+                for (int d = 0; d < 3; ++d)
+                    p ^= L[DEG3_LAYERS[l][d].col_base + ((c + DEG3_LAYERS[l][d].shift) & 127)];
+                if (p & 0x8000u) { ok = false; break; }
+            }
+        }
+        if (ok) { iters_used = iter + 1; converged = true; break; }
+    }
+    uint32_t be = 0;
+    for (int v = 0; v < K_INFO; ++v) be += (L[v] >> 15) & 1u;
+    return {iters_used, (!converged || be > 0) ? 1u : 0u, be};
+}
+
+static CpuResult decode_cpu_fp32(std::vector<float>& L, uint32_t max_iter, float damping) {
+    float R6[NUM_DEG6_LAYERS][Z_CIRC][6];
+    float R3[NUM_DEG3_LAYERS][Z_CIRC][3];
+    std::memset(R6, 0, sizeof(R6));
+    std::memset(R3, 0, sizeof(R3));
+
+    uint32_t iters_used = max_iter;
+    bool converged = false;
+
+    for (uint32_t iter = 0; iter < max_iter; ++iter) {
+        for (int l = 0; l < NUM_DEG6_LAYERS; ++l) {
+            for (int c = 0; c < Z_CIRC; ++c) {
+                int v[6];
+                float q[6];
+                for (int d = 0; d < 6; ++d) {
+                    v[d] = DEG6_LAYERS[l][d].col_base + ((c + DEG6_LAYERS[l][d].shift) & 127);
+                    q[d] = L[v[d]] - (iter > 0 ? R6[l][c][d] : 0.0f);
+                }
+                uint32_t s_tot = (f32_to_u32(q[0]) ^ f32_to_u32(q[3]))
+                               ^ (f32_to_u32(q[1]) ^ f32_to_u32(q[4]))
+                               ^ (f32_to_u32(q[2]) ^ f32_to_u32(q[5]));
+                float m03 = amin_star_f32(std::fabs(q[0]), std::fabs(q[3]));
+                float m14 = amin_star_f32(std::fabs(q[1]), std::fabs(q[4]));
+                float m25 = amin_star_f32(std::fabs(q[2]), std::fabs(q[5]));
+
+                float m_oth0 = amin_star_f32(m14, m25);
+                float r[6];
+                r[0] = copysign_xor_f32(amin_star_f32(m_oth0, std::fabs(q[3])) * damping, s_tot ^ f32_to_u32(q[0]));
+                r[3] = copysign_xor_f32(amin_star_f32(m_oth0, std::fabs(q[0])) * damping, s_tot ^ f32_to_u32(q[3]));
+
+                float m_oth1 = amin_star_f32(m03, m25);
+                r[1] = copysign_xor_f32(amin_star_f32(m_oth1, std::fabs(q[4])) * damping, s_tot ^ f32_to_u32(q[1]));
+                r[4] = copysign_xor_f32(amin_star_f32(m_oth1, std::fabs(q[1])) * damping, s_tot ^ f32_to_u32(q[4]));
+
+                float m_oth2 = amin_star_f32(m03, m14);
+                r[2] = copysign_xor_f32(amin_star_f32(m_oth2, std::fabs(q[5])) * damping, s_tot ^ f32_to_u32(q[2]));
+                r[5] = copysign_xor_f32(amin_star_f32(m_oth2, std::fabs(q[2])) * damping, s_tot ^ f32_to_u32(q[5]));
+
+                for (int d = 0; d < 6; ++d) {
+                    R6[l][c][d] = r[d];
+                    L[v[d]]     = q[d] + r[d];
+                }
+            }
+        }
+        for (int l = 0; l < NUM_DEG3_LAYERS; ++l) {
+            for (int c = 0; c < Z_CIRC; ++c) {
+                int v[3];
+                float q[3];
+                for (int d = 0; d < 3; ++d) {
+                    v[d] = DEG3_LAYERS[l][d].col_base + ((c + DEG3_LAYERS[l][d].shift) & 127);
+                    q[d] = L[v[d]] - (iter > 0 ? R3[l][c][d] : 0.0f);
+                }
+                uint32_t s_tot = f32_to_u32(q[0]) ^ f32_to_u32(q[1]) ^ f32_to_u32(q[2]);
+                float r[3];
+                r[0] = copysign_xor_f32(amin_star_f32(std::fabs(q[1]), std::fabs(q[2])) * damping, s_tot ^ f32_to_u32(q[0]));
+                r[1] = copysign_xor_f32(amin_star_f32(std::fabs(q[0]), std::fabs(q[2])) * damping, s_tot ^ f32_to_u32(q[1]));
+                r[2] = copysign_xor_f32(amin_star_f32(std::fabs(q[0]), std::fabs(q[1])) * damping, s_tot ^ f32_to_u32(q[2]));
+                for (int d = 0; d < 3; ++d) {
+                    R3[l][c][d] = r[d];
+                    L[v[d]]     = q[d] + r[d];
+                }
+            }
+        }
+        bool ok = true;
+        for (int l = 0; l < NUM_DEG6_LAYERS && ok; ++l) {
+            for (int c = 0; c < Z_CIRC; ++c) {
+                uint32_t p = 0;
+                for (int d = 0; d < 6; ++d)
+                    p ^= f32_to_u32(L[DEG6_LAYERS[l][d].col_base + ((c + DEG6_LAYERS[l][d].shift) & 127)]);
+                if (p & 0x80000000u) { ok = false; break; }
+            }
+        }
+        for (int l = 0; l < NUM_DEG3_LAYERS && ok; ++l) {
+            for (int c = 0; c < Z_CIRC; ++c) {
+                uint32_t p = 0;
+                for (int d = 0; d < 3; ++d)
+                    p ^= f32_to_u32(L[DEG3_LAYERS[l][d].col_base + ((c + DEG3_LAYERS[l][d].shift) & 127)]);
+                if (p & 0x80000000u) { ok = false; break; }
+            }
+        }
+        if (ok) { iters_used = iter + 1; converged = true; break; }
+    }
+    uint32_t be = 0;
+    for (int v = 0; v < K_INFO; ++v) be += (f32_to_u32(L[v]) >> 31) & 1u;
+    return {iters_used, (!converged || be > 0) ? 1u : 0u, be};
+}
+
+// ============================================================================
+// VERIFICATION GATEKEEPER (--verify)
+// ============================================================================
+static int run_verification(float damping, uint64_t seed) {
+    constexpr int NUM_CW = 64;
+    const double snrs[2] = {1.4, 2.0};
+    const uint32_t iter_tests[3] = {1, 5, 200};
+
+    std::cout << "================================================================\n";
+    std::cout << " GATEKEEPER DIFFERENTIAL VERIFICATION (CPU Golden vs GB10 GPU)\n";
+    std::cout << " Codewords: " << NUM_CW << " | Damping: " << damping << "\n";
+    std::cout << "================================================================\n";
+
+    uint16_t* d_bf16 = nullptr;
+    float*    d_fp32 = nullptr;
+    uint32_t *d_iters = nullptr, *d_fe = nullptr, *d_be = nullptr;
+    SimCounters* d_cnt = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_bf16, NUM_CW * N_VNODES * sizeof(uint16_t)));
+    CUDA_CHECK(cudaMalloc(&d_fp32, NUM_CW * N_VNODES * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_iters, NUM_CW * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&d_fe, NUM_CW * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&d_be, NUM_CW * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&d_cnt, sizeof(SimCounters)));
+
+    int total_failures = 0;
+    const uint32_t seed_lo = static_cast<uint32_t>(seed & 0xFFFFFFFFull);
+    const uint32_t seed_hi = static_cast<uint32_t>(seed >> 32);
+
+    for (double ebn0 : snrs) {
+        double snr_lin = std::pow(10.0, ebn0 / 10.0);
+        float mu    = static_cast<float>(2.0 * snr_lin);
+        float sigma = static_cast<float>(std::sqrt(4.0 * snr_lin));
+
+        std::vector<float>    init_fp32(NUM_CW * N_VNODES, 0.0f);
+        std::vector<uint16_t> init_bf16(NUM_CW * N_VNODES, 0u);
+        for (int cw = 0; cw < NUM_CW; ++cw) {
+            for (int tid = 0; tid < 128; ++tid) {
+                for (int b = 0; b < 4; ++b) {
+                    Uint4x32 rnd = philox4x32_10(static_cast<uint32_t>(cw), 0u,
+                                                 static_cast<uint32_t>(tid),
+                                                 static_cast<uint32_t>(b), seed_lo, seed_hi);
+                    float g[4];
+                    box_muller_pair(rnd.x, rnd.y, g[0], g[1]);
+                    box_muller_pair(rnd.z, rnd.w, g[2], g[3]);
+                    for (int j = 0; j < 4; ++j) {
+                        int idx = cw * N_VNODES + (b * 4 + j) * 128 + tid;
+                        float val = mu + sigma * g[j];
+                        init_fp32[idx] = val;
+                        init_bf16[idx] = f32_to_bf16_rne(val);
+                    }
+                }
+            }
+        }
+
+        for (uint32_t max_it : iter_tests) {
+            CUDA_CHECK(cudaMemcpy(d_bf16, init_bf16.data(), init_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            ldpc_ar4ja_bf16_kernel<<<NUM_CW, 128>>>(mu, sigma, damping, max_it, NUM_CW, NUM_CW, seed,
+                                                    d_cnt, d_bf16, d_iters, d_fe, d_be);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<uint16_t> gpu_bf16(NUM_CW * N_VNODES);
+            std::vector<uint32_t> g_iters(NUM_CW), g_fe(NUM_CW), g_be(NUM_CW);
+            CUDA_CHECK(cudaMemcpy(gpu_bf16.data(), d_bf16, gpu_bf16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_iters.data(), d_iters, NUM_CW * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_fe.data(), d_fe, NUM_CW * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_be.data(), d_be, NUM_CW * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+
+            uint64_t bf16_mismatches = 0;
+            uint32_t meta_mismatches = 0;
+            for (int cw = 0; cw < NUM_CW; ++cw) {
+                std::vector<uint16_t> cpu_L(init_bf16.begin() + cw * N_VNODES, init_bf16.begin() + (cw + 1) * N_VNODES);
+                CpuResult cr = decode_cpu_bf16(cpu_L, max_it, damping);
+                if (cr.iters != g_iters[cw] || cr.fe != g_fe[cw] || cr.be != g_be[cw]) meta_mismatches++;
+                for (int v = 0; v < N_VNODES; ++v) {
+                    if (cpu_L[v] != gpu_bf16[cw * N_VNODES + v]) bf16_mismatches++;
+                }
+            }
+            std::cout << "  [BF16-RNE] Eb/N0=" << std::fixed << std::setprecision(1) << ebn0
+                      << " dB | max_iter=" << std::setw(3) << max_it
+                      << " | LLR mismatches=" << bf16_mismatches
+                      << " | meta mismatches=" << meta_mismatches
+                      << " -> " << ((bf16_mismatches == 0 && meta_mismatches == 0) ? "PASS (BIT-EXACT)" : "FAIL")
+                      << "\n";
+            if (bf16_mismatches || meta_mismatches) total_failures++;
+
+            CUDA_CHECK(cudaMemcpy(d_fp32, init_fp32.data(), init_fp32.size() * sizeof(float), cudaMemcpyHostToDevice));
+            ldpc_ar4ja_fp32_kernel<<<NUM_CW, 128>>>(mu, sigma, damping, max_it, NUM_CW, NUM_CW, seed,
+                                                    d_cnt, d_fp32, d_iters, d_fe, d_be);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> gpu_fp32(NUM_CW * N_VNODES);
+            CUDA_CHECK(cudaMemcpy(gpu_fp32.data(), d_fp32, gpu_fp32.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_iters.data(), d_iters, NUM_CW * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_fe.data(), d_fe, NUM_CW * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_be.data(), d_be, NUM_CW * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+
+            double max_abs_diff = 0.0;
+            uint32_t fp32_meta_mismatches = 0;
+            for (int cw = 0; cw < NUM_CW; ++cw) {
+                std::vector<float> cpu_L(init_fp32.begin() + cw * N_VNODES, init_fp32.begin() + (cw + 1) * N_VNODES);
+                CpuResult cr = decode_cpu_fp32(cpu_L, max_it, damping);
+                if (cr.iters != g_iters[cw] || cr.fe != g_fe[cw] || cr.be != g_be[cw]) fp32_meta_mismatches++;
+                for (int v = 0; v < N_VNODES; ++v) {
+                    double d = std::fabs(static_cast<double>(cpu_L[v]) - static_cast<double>(gpu_fp32[cw * N_VNODES + v]));
+                    if (d > max_abs_diff) max_abs_diff = d;
+                }
+            }
+            bool fp32_ok = (fp32_meta_mismatches == 0 && max_abs_diff < 1e-4);
+            std::cout << "  [FP32    ] Eb/N0=" << std::fixed << std::setprecision(1) << ebn0
+                      << " dB | max_iter=" << std::setw(3) << max_it
+                      << " | max_abs_diff=" << std::scientific << std::setprecision(2) << max_abs_diff
+                      << " | meta mismatches=" << fp32_meta_mismatches
+                      << " -> " << (fp32_ok ? "PASS" : "FAIL") << "\n";
+            if (!fp32_ok) total_failures++;
+        }
+    }
+
+    CUDA_CHECK(cudaFree(d_bf16));
+    CUDA_CHECK(cudaFree(d_fp32));
+    CUDA_CHECK(cudaFree(d_iters));
+    CUDA_CHECK(cudaFree(d_fe));
+    CUDA_CHECK(cudaFree(d_be));
+    CUDA_CHECK(cudaFree(d_cnt));
+
+    std::cout << "================================================================\n";
+    std::cout << (total_failures == 0 ? " ALL VERIFICATION GATES PASSED!\n" : " VERIFICATION FAILED!\n");
+    std::cout << "================================================================\n";
+    return total_failures == 0 ? 0 : 1;
+}
+
+// ============================================================================
+// SINGLE SNR POINT SIMULATION RUNNER
+// ============================================================================
+struct PointResult {
+    double ebn0_db;
+    uint64_t total_blocks;
+    uint64_t total_be;
+    uint64_t total_fe;
+    double ber;
+    double fer;
+    double mean_iters;
+    double throughput_msps;
+    double wall_s;
+};
+
+static PointResult run_snr_point(
+    const std::string& mode,
+    double ebn0_db,
+    uint64_t max_blocks,
+    uint64_t min_fe,
+    uint32_t max_iter,
+    float damping,
+    uint64_t seed,
+    int num_sms
+) {
+    double snr_lin = std::pow(10.0, ebn0_db / 10.0);
+    float mu    = static_cast<float>(2.0 * snr_lin);
+    float sigma = static_cast<float>(std::sqrt(4.0 * snr_lin));
+
+    SimCounters* d_cnt = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_cnt, sizeof(SimCounters)));
+    CUDA_CHECK(cudaMemset(d_cnt, 0, sizeof(SimCounters)));
+
+    int blocks_per_sm = 0;
+    if (mode == "bf16") {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_bf16_kernel, 128, 0));
+    } else if (mode == "fp32") {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_fp32_kernel, 128, 0));
+    } else {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_fp16x2_kernel, 128, 0));
+    }
+    int grid_blocks = std::max(1, num_sms * std::max(1, blocks_per_sm));
+
+    auto t0 = std::chrono::steady_clock::now();
+    if (mode == "bf16") {
+        ldpc_ar4ja_bf16_kernel<<<grid_blocks, 128>>>(mu, sigma, damping, max_iter, max_blocks, min_fe, seed,
+                                                     d_cnt, nullptr, nullptr, nullptr, nullptr);
+    } else if (mode == "fp32") {
+        ldpc_ar4ja_fp32_kernel<<<grid_blocks, 128>>>(mu, sigma, damping, max_iter, max_blocks, min_fe, seed,
+                                                     d_cnt, nullptr, nullptr, nullptr, nullptr);
+    } else {
+        ldpc_ar4ja_fp16x2_kernel<<<grid_blocks, 128>>>(mu, sigma, damping, max_iter, max_blocks, min_fe, seed, d_cnt);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto t1 = std::chrono::steady_clock::now();
+
+    SimCounters h_cnt{};
+    CUDA_CHECK(cudaMemcpy(&h_cnt, d_cnt, sizeof(SimCounters), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaFree(d_cnt));
+
+    double wall_s = std::chrono::duration<double>(t1 - t0).count();
+    double blks   = static_cast<double>(h_cnt.blocks_done);
+    double fer    = (blks > 0) ? static_cast<double>(h_cnt.total_fe) / blks : 0.0;
+    double ber    = (blks > 0) ? static_cast<double>(h_cnt.total_be) / (blks * static_cast<double>(K_INFO)) : 0.0;
+    double miters = (blks > 0) ? static_cast<double>(h_cnt.total_iters) / blks : 0.0;
+    double msps   = (wall_s > 0.0) ? (blks * static_cast<double>(N_TX) / wall_s / 1e6) : 0.0;
+
+    return {ebn0_db, h_cnt.blocks_done, h_cnt.total_be, h_cnt.total_fe, ber, fer, miters, msps, wall_s};
+}
+
+int main(int argc, char** argv) {
+    bool do_verify = false;
+    std::string mode = "bf16";
+    double ebn0_single = 2.0;
+    std::string waterfall_spec = "";
+    uint64_t max_blocks = 10000000ull;
+    uint64_t min_fe = 25ull;
+    uint32_t max_iter = 200u;
+    float damping = 0.9375f;
+    uint64_t seed = 0x123456789ABCDEF0ull;
+    std::string csv_path = "";
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--verify") {
+            do_verify = true;
+        } else if (arg == "--mode" && i + 1 < argc) {
+            mode = argv[++i];
+        } else if (arg == "--ebn0" && i + 1 < argc) {
+            ebn0_single = std::stod(argv[++i]);
+        } else if (arg == "--waterfall" && i + 1 < argc) {
+            waterfall_spec = argv[++i];
+        } else if (arg == "--max-blocks" && i + 1 < argc) {
+            max_blocks = std::stoull(argv[++i]);
+        } else if (arg == "--min-fe" && i + 1 < argc) {
+            min_fe = std::stoull(argv[++i]);
+        } else if (arg == "--max-iter" && i + 1 < argc) {
+            max_iter = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--damping" && i + 1 < argc) {
+            damping = std::stof(argv[++i]);
+        } else if (arg == "--seed" && i + 1 < argc) {
+            seed = std::stoull(argv[++i]);
+        } else if (arg == "--csv" && i + 1 < argc) {
+            csv_path = argv[++i];
+        } else if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: ./ldpc_gb10 [--verify] [--mode bf16|fp32|fp16x2]\n"
+                      << "                   [--ebn0 2.0 | --waterfall start:stop:step | --waterfall a,b,c]\n"
+                      << "                   [--max-blocks 10000000] [--min-fe 25] [--max-iter 200]\n"
+                      << "                   [--damping 0.9375] [--seed N] [--csv path.csv]\n";
+            return 0;
+        }
+    }
+
+    cudaDeviceProp prop{};
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+    std::cout << "[GPU] " << prop.name << " | sm_" << prop.major << prop.minor
+              << " | SMs=" << prop.multiProcessorCount
+              << " | SMEM/SM=" << (prop.sharedMemPerMultiprocessor / 1024) << " KB\n";
+
+    if (do_verify) {
+        return run_verification(damping, seed);
+    }
+
+    if (mode != "bf16" && mode != "fp32" && mode != "fp16x2") {
+        std::cerr << "Invalid --mode: " << mode << " (expected bf16, fp32, or fp16x2)\n";
+        return 1;
+    }
+
+    std::vector<double> snr_points;
+    if (!waterfall_spec.empty()) {
+        if (waterfall_spec.find(':') != std::string::npos) {
+            double s = 0, e = 0, step = 0.1;
+            if (std::sscanf(waterfall_spec.c_str(), "%lf:%lf:%lf", &s, &e, &step) == 3 && step > 0) {
+                for (double x = s; x <= e + 1e-9; x += step) snr_points.push_back(x);
+            }
+        } else {
+            std::stringstream ss(waterfall_spec);
+            std::string tok;
+            while (std::getline(ss, tok, ',')) {
+                if (!tok.empty()) snr_points.push_back(std::stod(tok));
+            }
+        }
+    } else {
+        snr_points.push_back(ebn0_single);
+    }
+
+    int blocks_per_sm = 0;
+    if (mode == "bf16") {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_bf16_kernel, 128, 0));
+    } else if (mode == "fp32") {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_fp32_kernel, 128, 0));
+    } else {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_fp16x2_kernel, 128, 0));
+    }
+    int cws_per_blk = (mode == "fp16x2") ? 2 : 1;
+    std::cout << "[CFG] Mode=" << mode
+              << " | Blocks/SM=" << blocks_per_sm
+              << " | Active Blocks=" << (prop.multiProcessorCount * blocks_per_sm)
+              << " | Concurrent CWs=" << (prop.multiProcessorCount * blocks_per_sm * cws_per_blk)
+              << " | MaxIter=" << max_iter << " | Damping=" << damping << "\n";
+
+    std::ofstream csv_out;
+    if (!csv_path.empty()) {
+        fs::path p(csv_path);
+        if (p.has_parent_path()) fs::create_directories(p.parent_path());
+        bool exists = fs::exists(p);
+        csv_out.open(csv_path, std::ios::app);
+        if (!exists) {
+            csv_out << "EbN0_dB,Total_Blocks,Total_Bit_Errors,Total_Block_Errors,BER,FER,Mean_Iterations,Throughput_Msps,Host_Wall_s\n";
+        }
+    }
+
+    std::cout << "EbN0(dB) |     Blocks |    FE |       BE |        FER |        BER | MeanIter |  Msps (Gsps) |  Wall(s)\n";
+    std::cout << "---------+------------+-------+----------+------------+------------+----------+--------------+---------\n";
+
+    for (size_t idx = 0; idx < snr_points.size(); ++idx) {
+        double snr = snr_points[idx];
+        uint64_t pt_seed = seed + idx * 0x9E3779B97F4A7C15ull;
+        PointResult r = run_snr_point(mode, snr, max_blocks, min_fe, max_iter, damping, pt_seed, prop.multiProcessorCount);
+
+        std::printf("%8.2f | %10llu | %5llu | %8llu | %10.3e | %10.3e | %8.3f | %7.1f (%4.2f) | %8.3f\n",
+                    r.ebn0_db,
+                    static_cast<unsigned long long>(r.total_blocks),
+                    static_cast<unsigned long long>(r.total_fe),
+                    static_cast<unsigned long long>(r.total_be),
+                    r.fer, r.ber, r.mean_iters,
+                    r.throughput_msps, r.throughput_msps / 1000.0,
+                    r.wall_s);
+        std::fflush(stdout);
+
+        if (csv_out.is_open()) {
+            csv_out << std::fixed << std::setprecision(2) << r.ebn0_db << ","
+                    << r.total_blocks << ","
+                    << r.total_be << ","
+                    << r.total_fe << ","
+                    << std::scientific << std::setprecision(6) << r.ber << ","
+                    << r.fer << ","
+                    << std::fixed << std::setprecision(3) << r.mean_iters << ","
+                    << std::setprecision(2) << r.throughput_msps << ","
+                    << std::setprecision(2) << r.wall_s << "\n";
+            csv_out.flush();
+        }
+    }
+    return 0;
+}
