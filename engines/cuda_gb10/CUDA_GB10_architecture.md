@@ -126,7 +126,7 @@ Ultra-deep error-floor campaigns ($10^{-8}\text{--}10^{-10}$ FER, $10^{10}$ code
 
 ### 4.1 Stateless Counter-Based Philox-4x32-10 PRNG
 Instead of stateful `xoshiro128+` with sequential `jump()`/`long_jump()` chains, `ldpc_gb10.cu` implements the 10-round **Philox-4x32-10** bijection (Salmon et al., SC11; passes TestU01 BigCrush) inline as a `__host__ __device__` function:
-- **64-bit Key:** `{seed_lo, seed_hi}` derived from `--seed` and incremented by the 64-bit golden-ratio constant `0x9E3779B97F4A7C15` per SNR point in waterfall mode.
+- **64-bit Key:** `{seed_lo, seed_hi}` derived from `--seed` via `SplitMix64` hashed with the quantized $E_b/N_0$ value (`std::llround(ebn0_db * 10000.0)`), ensuring each $E_b/N_0$ point gets a deterministic, start-point-independent Philox key. In 4× Spark Ring mode, each node rank $r \in \{0..3\}$ also receives a disjoint `SplitMix64` base key so all 4 GPUs are 100% non-overlapping.
 - **128-bit Counter:** `{cw_id_lo, cw_id_hi, tid (0..127), pair_idx (0..7)}`.
 - **Properties:**
   - **Zero persistent RNG state** in global or shared memory.
@@ -278,3 +278,67 @@ make clean all
 ./ldpc_gb10 --mode fp16x2 --waterfall 1.40:2.60:0.10 --min-fe 25 --max-blocks 10000000000 --max-iter 200 \
             --csv ../../Results/results_cuda_gb10_ar4ja_r12_waterfall.csv
 ```
+
+---
+
+## 9. Interactive WebApp, Tunable Simulation Options & 4× Spark Ring Guide
+
+The live web interface (`engines/cuda_gb10/webapp/`, port `8095` on `spark-0`) orchestrates real-time Monte Carlo waterfall sweeps and parameter auto-sweeps across 1 to 4 NVIDIA DGX Spark units (`spark-0`..`spark-3`, up to **192 SMs / 24,576 CUDA cores / ~95–115+ Gsps**).
+
+### 9.1 Check-Node Algorithms & Belief Damping ($\beta$) / Offset ($\gamma$) Application
+
+**Belief Damping ($\beta$) and Check-Node Offset ($\gamma$) are applied in the exact same way across all 4 check-node algorithms and all 3 precision modes:**
+- **Intermediate tree reductions** (for degree-6 checks: `m03`, `m14`, `m25`, `m_oth0..2`) execute **undamped** ($\beta = 1.0, \gamma = 0.0$).
+- **Final outgoing check-to-variable magnitude only** subtracts $\gamma$ once and then scales by $\beta$:
+  $$|r_{m \to v}| = \beta \cdot \max\!\Big(\min(a, b) - g_{\mathrm{algo}}(|a - b|) - \gamma,\; 0\Big)$$
+  $$r_{m \to v} = \operatorname{copysign}\!\left(|r_{m \to v}|,\; s_{\mathrm{tot}} \oplus \operatorname{sgn}(q_v)\right), \qquad L_v^{\mathrm{new}} = q_v + r_{m \to v}$$
+
+Only the Jacobi correction term $g_{\mathrm{algo}}(\Delta)$ ($\Delta = |a - b|$) differs across the four algorithms:
+
+| Algorithm (`--algo`) | Correction Term $g_{\mathrm{algo}}(\Delta)$ | Typical Optimal $\beta$ / $\gamma$ | Speed & Decoding Behavior |
+| :--- | :--- | :--- | :--- |
+| **`amin2` — AMin\* 2-Piece** *(Dr. Jones, MILCOM 2003)* | $\max(0,\; 0.69315 - 0.400\Delta,\; 0.65715 - 0.328\Delta)$ | $\beta \approx 0.90\text{--}0.95,\ \gamma = 0$ | **Default.** Fastest Jacobi-accurate rule (`22–29 Gsps`/Spark); matches Exact Log-MAP within `<0.01 dB`. |
+| **`amin3` — AMin\* 3-Piece Hull** | $\max(0,\; 0.67862 - 0.39622\Delta,\; 0.48710 - 0.18297\Delta,\; 0.17614 - 0.04029\Delta)$ | $\beta \approx 0.90\text{--}0.95,\ \gamma = 0$ | Tighter 3-segment convex hull of $\ln(1 + e^{-\Delta})$; ~5–10% slower than `amin2`. |
+| **`minsum` — Min-Sum** *(Normalized / Offset)* | $0$ | **Norm:** $\beta \approx 0.72\text{--}0.80,\ \gamma = 0$<br>**Offset:** $\beta = 1.0,\ \gamma \approx 0.25\text{--}0.35$ | Overestimates check magnitudes when $\beta = 1, \gamma = 0$; requires heavier damping or offset to prevent error-floor degradation. |
+| **`exact` — Exact Jacobi Log-MAP** | $\ln(1 + e^{-\Delta})$ (`log1pf(__expf(-diff))`) | $\beta \approx 0.90\text{--}1.00,\ \gamma = 0$ | Exact transcendental reference; slower in `fp16x2` due to FP32 `exp`/`log1p` conversion. |
+
+### 9.2 GPU Precision Modes (`--mode`) & Error-Floor Sensitivity
+
+| Precision Mode | Format & Range | Per-Spark Speed (`2.0–2.6 dB`) | 4× Spark Ring Speed | Notes |
+| :--- | :--- | :---: | :---: | :--- |
+| **`fp16x2` (SIMD)** | IEEE FP16 (`10`-bit mantissa, `±512` clamp, 2 CWs/blk) | **22–29 Gsps** | **~90–115+ Gsps** | Fastest mode. 8× finer mantissa than BF16 + `±512` saturation clamp can help escape trapping sets at the $10^{-9}$ error floor. |
+| **`fp32` (IEEE)** | IEEE FP32 (`23`-bit mantissa, unclamped, 1 CW/blk) | **14–18 Gsps** | **~56–72 Gsps** | Full floating-point reference with zero quantization noise. |
+| **`bf16` (RNE)** | BF16-RNE (`7`-bit mantissa, unclamped, 1 CW/blk) | **9–11 Gsps** | **~36–44 Gsps** | 100% bit-exact match to Tenstorrent QuietBox 2 BF16-RNE arithmetic. |
+
+### 9.3 Complete Simulation Controls & Stopping Budgets
+
+> **Note on Slider Behavior:** All controls are snapshotted when you click **Run Simulation** so every point in a sweep uses a single clean decoder configuration (sliders are not live mid-run). To compare settings, click **Pin Run to Overlay**, adjust a parameter, and start a new run.
+
+| Control | Range / Default | Purpose |
+| :--- | :--- | :--- |
+| **Compute Nodes (`spark-0..3`)** | Any subset (default: **All 4**) | Selects which DGX Spark GB10 units participate in Waterfall fan-out or parallel Auto-Sweep. |
+| **Start / Stop / Step (dB)** | `-1.0` to `4.0 dB` (step `0.05–1.0`) | Defines the $E_b/N_0$ sweep grid (up to 41 points per sweep). |
+| **Belief Damping ($\beta$)** | `0.50` – `1.05` (default `0.9375`) | Final multiplicative check-node scale (`r ← β·r`). Mild damping (`0.90–0.95`) stabilizes row-layered AMin\* against short-cycle overconfidence. |
+| **Check-Node Offset ($\gamma$)** | `0.00` – `0.50` (default `0.00`) | Final subtractive magnitude offset (`|r| ← max(|r| − γ, 0)`). Primarily used for Offset Min-Sum. |
+| **Channel LLR Clamp ($L_{\max}$)** | `0` (Off) – `20` (default `Off`) | Clamps initial channel LLRs to $[-L_{\max}, +L_{\max}]$ before decoding to study ADC saturation/quantization effects. |
+| **Max Iterations** | `5` – `200` (default `200`) | Iteration ceiling per codeword. Early syndrome exit stops converged frames immediately (typically 5–10 iters at 1.8–2.6 dB). |
+| **Target FE** | `1` – `1,000` (default `25`) | Early-stop frame error target per $E_b/N_0$ point. |
+| **Max Blocks** | `1,000` – `1,000,000,000,000` (**1T**, default **`10e9`**) | Codeword ceiling per $E_b/N_0$ point (64-bit `uint64_t` counters throughout). |
+| **Sec / Point** | `1` – `86,400 s` (default **`3600 s`**) | Wall-clock time cap per $E_b/N_0$ point. Each point advances as soon as **any** of Target FE, Max Blocks, or Sec / Point is reached first. |
+| **Pin Run to Overlay / Export CSV** | Action buttons | Pin freezes the current FER/BER curve onto the chart for multi-run overlays; Export CSV downloads the full results table. |
+
+### 9.4 PRNG Seeding (`Random` vs. `Fixed CRN`) & Multi-Node Disjointness
+- **Within a run:** Every `(node_rank, ebn0_db, cw_id, tid, b)` maps to a strictly unique 128-bit Philox-4x32-10 input:
+  1. Each Spark node rank ($r \in \{0, 1, 2, 3\}$) gets a disjoint 64-bit base key via `SplitMix64` (`spark-0` uses `base_seed`; `spark-1..3` use `SplitMix64(base_seed ^ (r * 0x9E3779B97F4A7C15))`).
+  2. Each $E_b/N_0$ point hashes its quantized value (`llround(ebn0_db * 10000)`) into `pt_seed` via `SplitMix64`, so changing the sweep start point or step never shifts or collides an SNR point's noise stream.
+  3. Within each GPU, threadblocks claim disjoint `cw_id` chunks via monotonic `atomicAdd`.
+- **Random (Fresh / Run):** Draws a fresh 64-bit `secrets.randbits(64)` seed per run — statistically independent across runs and safe to pool. The generated seed is shown in the Base Seed box so you can copy it or switch to Fixed to replay any rare error event.
+- **Fixed (CRN Replay):** Reuses the specified 64-bit seed so two runs (e.g., `AMin* 2-Piece` vs `AMin* 3-Piece` or `β = 0.9375` vs `β = 0.90`) evaluate the **exact same channel noise realizations** at every $E_b/N_0$ (Common Random Numbers).
+
+### 9.5 4× Spark Ring Execution, Auto-Sweep, Live 95% Error Bars & vLLM Coexistence
+- **Coordinated 4× Waterfall Fan-Out:** All selected Sparks run the active $E_b/N_0$ point concurrently; `server.py` sums completed atomic slices live and stops all nodes together when combined `Target FE`, `Max Blocks`, or `Sec / Point` is met (guaranteed zero orphaned remote processes via per-seed `pkill`).
+- **Parallel Auto-Sweep Optimizer:** Evaluates 5 strategies (`Sweep Damping β`, `Compare All Algorithms`, `Sweep Offset γ`, `Sweep Channel Clamp Lmax`, `2D Grid β×γ`) with up to 4 candidates running simultaneously (1 per Spark) under a shared CRN seed, ranking winners by lowest FER → lowest Mean Iterations → highest throughput.
+- **Live 95% Poisson Error Bars & Auto-Scaling Log Y-Axis:** Computes exact Garwood 95% Poisson confidence intervals ($k = 1\dots 30$ exact lookup + Wilson-Hilferty $\chi^2$ for $k > 30$) on Live Spark, Pinned, QuietBox 2 reference, and Auto-Sweep FER curves. The log Y-axis auto-scales dynamically below `1e-10` as deeper error floors are reached.
+- **QuietBox 2 Reference Curve Specification:** The overlaid QuietBox 2 reference curve (`440 Blackhole Tensix cores`, `10B` blocks at `2.5–2.6 dB`) was generated with **`AMin* 2-Piece` (`amin2`)**, **`BF16-RNE`**, **`β = 0.9375`**, **`γ = 0.00`**, **unclipped channel LLRs** (`LDPC_ENABLE_CH_CLAMP = 0`), and **`Max Iterations = 200`**.
+- **vLLM Ring Coexistence:** `ldpc_gb10` uses only `~174 MiB` GPU memory per Spark and `0 MB` DRAM decode traffic, safely coexisting with resident `DeepSeek` vLLM weights (`~89 GiB` / `128 GB`). The header polls `vllm_node` `/metrics` and displays an amber **`⚠ LLM Ring Active`** warning whenever active inference is time-slicing GB10 SMs.
+
