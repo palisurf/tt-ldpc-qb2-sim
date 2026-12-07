@@ -2001,6 +2001,19 @@ static int run_noise_stats(uint64_t num_samples, uint64_t seed) {
     return 0;
 }
 
+static inline uint64_t splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+static inline uint64_t derive_snr_seed(uint64_t base_seed, double ebn0_db) {
+    int64_t snr_q = static_cast<int64_t>(std::llround(ebn0_db * 10000.0));
+    uint64_t snr_bits = static_cast<uint64_t>(snr_q);
+    return splitmix64(base_seed ^ splitmix64(snr_bits ^ 0xA0761D6478BD642Full));
+}
+
 int main(int argc, char** argv) {
     bool do_verify = false;
     bool do_noise_stats = false;
@@ -2145,7 +2158,7 @@ int main(int argc, char** argv) {
 
     for (size_t idx = 0; idx < snr_points.size(); ++idx) {
         double snr = snr_points[idx];
-        uint64_t pt_seed = seed + idx * 0x9E3779B97F4A7C15ull;
+        uint64_t pt_seed = derive_snr_seed(seed, snr);
         PointResult r = run_snr_point(mode, algo, snr, max_blocks, min_fe, max_iter,
                                       damping, offset, ch_clip, pt_seed, prop.multiProcessorCount,
                                       stream_json, max_sec_per_point);
