@@ -166,17 +166,49 @@ __host__ __device__ __forceinline__ void box_muller_pair_64bit(
 }
 
 // ----------------------------------------------------------------------------
-// Dr. Jones' Branchless 2-Region Approximate-Min* (MILCOM 2003)
-// Exact match to QuietBox 2 compute_trisc.cpp
+// Tunable Check-Node Algorithms (Compile-Time Specialized for Zero Spills)
+//   ALGO_AMIN2  = 0: Dr. Jones' 2-Region Approximate-Min* (MILCOM 2003)
+//   ALGO_AMIN3  = 1: Enhanced 3-Piece Convex Hull Approximate-Min*
+//   ALGO_MINSUM = 2: Normalized / Offset Min-Sum (g(diff) = 0)
+//   ALGO_EXACT  = 3: Exact Jacobi Log-MAP (g(diff) = ln(1 + exp(-diff)))
 // ----------------------------------------------------------------------------
-__host__ __device__ __forceinline__ float amin_star_f32(float a, float b) {
+enum CheckAlgo : int {
+    ALGO_AMIN2  = 0,
+    ALGO_AMIN3  = 1,
+    ALGO_MINSUM = 2,
+    ALGO_EXACT  = 3
+};
+
+template <int ALGO>
+__host__ __device__ __forceinline__ float amin_star_f32_t(float a, float b, float offset) {
     float min_v = fminf(a, b);
+    if constexpr (ALGO == ALGO_MINSUM) {
+        return fmaxf(min_v - offset, 0.0f);
+    }
     float max_v = fmaxf(a, b);
     float diff  = max_v - min_v;
-    float line1 = 0.69315f - 0.4000f * diff;
-    float line2 = 0.65715f - 0.3280f * diff;
-    float corr  = fmaxf(fmaxf(line1, line2), 0.0f);
-    return fmaxf(min_v - corr, 0.0f);
+    float corr  = 0.0f;
+    if constexpr (ALGO == ALGO_AMIN2) {
+        float line1 = 0.69315f - 0.4000f * diff;
+        float line2 = 0.65715f - 0.3280f * diff;
+        corr = fmaxf(fmaxf(line1, line2), 0.0f);
+    } else if constexpr (ALGO == ALGO_AMIN3) {
+        float line1 = 0.67862f - 0.39622f * diff;
+        float line2 = 0.48710f - 0.18297f * diff;
+        float line3 = 0.17614f - 0.04029f * diff;
+        corr = fmaxf(fmaxf(fmaxf(line1, line2), line3), 0.0f);
+    } else if constexpr (ALGO == ALGO_EXACT) {
+#ifdef __CUDA_ARCH__
+        corr = log1pf(__expf(-diff));
+#else
+        corr = std::log1p(std::exp(-diff));
+#endif
+    }
+    return fmaxf(min_v - corr - offset, 0.0f);
+}
+
+__host__ __device__ __forceinline__ float amin_star_f32(float a, float b) {
+    return amin_star_f32_t<ALGO_AMIN2>(a, b, 0.0f);
 }
 
 __host__ __device__ __forceinline__ float copysign_xor_f32(float mag, uint32_t sign_bits) {
@@ -195,20 +227,40 @@ __device__ __forceinline__ __half2 u32_to_h2(uint32_t u) {
     return *reinterpret_cast<__half2*>(&u);
 }
 
-__device__ __forceinline__ __half2 amin_star_h2(__half2 a, __half2 b) {
-    const __half2 zero   = __float2half2_rn(0.0f);
-    const __half2 c1_i   = __float2half2_rn(0.69315f);
-    const __half2 c1_s   = __float2half2_rn(-0.4000f);
-    const __half2 c2_i   = __float2half2_rn(0.65715f);
-    const __half2 c2_s   = __float2half2_rn(-0.3280f);
-
+template <int ALGO>
+__device__ __forceinline__ __half2 amin_star_h2_t(__half2 a, __half2 b, __half2 h_offset) {
+    const __half2 zero = __float2half2_rn(0.0f);
     __half2 min_v = __hmin2(a, b);
+    if constexpr (ALGO == ALGO_MINSUM) {
+        return __hmax2(__hsub2(min_v, h_offset), zero);
+    }
     __half2 max_v = __hmax2(a, b);
     __half2 diff  = __hsub2(max_v, min_v);
-    __half2 line1 = __hfma2(c1_s, diff, c1_i);
-    __half2 line2 = __hfma2(c2_s, diff, c2_i);
-    __half2 corr  = __hmax2(__hmax2(line1, line2), zero);
-    return __hmax2(__hsub2(min_v, corr), zero);
+    __half2 corr  = zero;
+    if constexpr (ALGO == ALGO_AMIN2) {
+        const __half2 c1_i = __float2half2_rn(0.69315f);
+        const __half2 c1_s = __float2half2_rn(-0.4000f);
+        const __half2 c2_i = __float2half2_rn(0.65715f);
+        const __half2 c2_s = __float2half2_rn(-0.3280f);
+        __half2 line1 = __hfma2(c1_s, diff, c1_i);
+        __half2 line2 = __hfma2(c2_s, diff, c2_i);
+        corr = __hmax2(__hmax2(line1, line2), zero);
+    } else if constexpr (ALGO == ALGO_AMIN3) {
+        const __half2 c1_i = __float2half2_rn(0.67862f);
+        const __half2 c1_s = __float2half2_rn(-0.39622f);
+        const __half2 c2_i = __float2half2_rn(0.48710f);
+        const __half2 c2_s = __float2half2_rn(-0.18297f);
+        const __half2 c3_i = __float2half2_rn(0.17614f);
+        const __half2 c3_s = __float2half2_rn(-0.04029f);
+        __half2 line1 = __hfma2(c1_s, diff, c1_i);
+        __half2 line2 = __hfma2(c2_s, diff, c2_i);
+        __half2 line3 = __hfma2(c3_s, diff, c3_i);
+        corr = __hmax2(__hmax2(__hmax2(line1, line2), line3), zero);
+    } else if constexpr (ALGO == ALGO_EXACT) {
+        float2 df = __half22float2(diff);
+        corr = __floats2half2_rn(log1pf(__expf(-df.x)), log1pf(__expf(-df.y)));
+    }
+    return __hmax2(__hsub2(__hsub2(min_v, corr), h_offset), zero);
 }
 
 __device__ __forceinline__ __half2 copysign_xor_h2(__half2 mag, uint32_t sign_bits) {
@@ -231,15 +283,19 @@ struct SimCounters {
 // KERNEL 1: BF16-RNE Storage (5.12 KB SMEM) + FP32 Compute (1 CW / Block)
 // R_{m,d} packed as 30 x uint32_t in thread-local registers (0 spills)
 // ============================================================================
+template <int ALGO>
 __global__ void __launch_bounds__(128, 5)
 ldpc_ar4ja_bf16_kernel(
     float mu_llr,
     float sigma_llr,
     float damping,
+    float offset,
+    float ch_clip,
     uint32_t max_iter,
     uint64_t max_blocks,
     uint64_t min_fe,
     uint64_t global_seed,
+    uint64_t cw_offset,
     SimCounters* __restrict__ counters,
     uint16_t* __restrict__ verify_llrs,
     uint32_t* __restrict__ verify_iters,
@@ -306,16 +362,23 @@ ldpc_ar4ja_bf16_kernel(
                     smem_L[k * 128 + tid] = src[k * 128 + tid];
                 }
             } else {
-                const uint32_t cw_lo = static_cast<uint32_t>(cw_id & 0xFFFFFFFFull);
-                const uint32_t cw_hi = static_cast<uint32_t>(cw_id >> 32);
+                const uint64_t gid = cw_offset + cw_id;
+                const uint32_t cw_lo = static_cast<uint32_t>(gid & 0xFFFFFFFFull);
+                const uint32_t cw_hi = static_cast<uint32_t>(gid >> 32);
                 #pragma unroll
                 for (int b = 0; b < 8; ++b) {
                     Uint4x32 rnd = philox4x32_10(cw_lo, cw_hi, static_cast<uint32_t>(tid),
                                                  static_cast<uint32_t>(b), seed_lo, seed_hi);
                     float g0, g1;
                     box_muller_pair_64bit(rnd.x, rnd.y, rnd.z, g0, g1);
-                    smem_L[(b * 2 + 0) * 128 + tid] = f32_to_bf16_rne(mu_llr + sigma_llr * g0);
-                    smem_L[(b * 2 + 1) * 128 + tid] = f32_to_bf16_rne(mu_llr + sigma_llr * g1);
+                    float v0_ch = mu_llr + sigma_llr * g0;
+                    float v1_ch = mu_llr + sigma_llr * g1;
+                    if (ch_clip > 0.0f) {
+                        v0_ch = fminf(fmaxf(v0_ch, -ch_clip), ch_clip);
+                        v1_ch = fminf(fmaxf(v1_ch, -ch_clip), ch_clip);
+                    }
+                    smem_L[(b * 2 + 0) * 128 + tid] = f32_to_bf16_rne(v0_ch);
+                    smem_L[(b * 2 + 1) * 128 + tid] = f32_to_bf16_rne(v1_ch);
                 }
                 #pragma unroll
                 for (int p = 16; p < 20; ++p) {
@@ -360,21 +423,21 @@ ldpc_ar4ja_bf16_kernel(
                                    ^ (f32_to_u32(q1) ^ f32_to_u32(q4))
                                    ^ (f32_to_u32(q2) ^ f32_to_u32(q5));
 
-                    float m03 = amin_star_f32(fabsf(q0), fabsf(q3));
-                    float m14 = amin_star_f32(fabsf(q1), fabsf(q4));
-                    float m25 = amin_star_f32(fabsf(q2), fabsf(q5));
+                    float m03 = amin_star_f32_t<ALGO>(fabsf(q0), fabsf(q3), 0.0f);
+                    float m14 = amin_star_f32_t<ALGO>(fabsf(q1), fabsf(q4), 0.0f);
+                    float m25 = amin_star_f32_t<ALGO>(fabsf(q2), fabsf(q5), 0.0f);
 
-                    float m_oth0 = amin_star_f32(m14, m25);
-                    float r0_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth0, fabsf(q3)) * damping, s_tot ^ f32_to_u32(q0)));
-                    float r3_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth0, fabsf(q0)) * damping, s_tot ^ f32_to_u32(q3)));
+                    float m_oth0 = amin_star_f32_t<ALGO>(m14, m25, 0.0f);
+                    float r0_f = round_bf16_f32(copysign_xor_f32(amin_star_f32_t<ALGO>(m_oth0, fabsf(q3), offset) * damping, s_tot ^ f32_to_u32(q0)));
+                    float r3_f = round_bf16_f32(copysign_xor_f32(amin_star_f32_t<ALGO>(m_oth0, fabsf(q0), offset) * damping, s_tot ^ f32_to_u32(q3)));
 
-                    float m_oth1 = amin_star_f32(m03, m25);
-                    float r1_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth1, fabsf(q4)) * damping, s_tot ^ f32_to_u32(q1)));
-                    float r4_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth1, fabsf(q1)) * damping, s_tot ^ f32_to_u32(q4)));
+                    float m_oth1 = amin_star_f32_t<ALGO>(m03, m25, 0.0f);
+                    float r1_f = round_bf16_f32(copysign_xor_f32(amin_star_f32_t<ALGO>(m_oth1, fabsf(q4), offset) * damping, s_tot ^ f32_to_u32(q1)));
+                    float r4_f = round_bf16_f32(copysign_xor_f32(amin_star_f32_t<ALGO>(m_oth1, fabsf(q1), offset) * damping, s_tot ^ f32_to_u32(q4)));
 
-                    float m_oth2 = amin_star_f32(m03, m14);
-                    float r2_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth2, fabsf(q5)) * damping, s_tot ^ f32_to_u32(q2)));
-                    float r5_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(m_oth2, fabsf(q2)) * damping, s_tot ^ f32_to_u32(q5)));
+                    float m_oth2 = amin_star_f32_t<ALGO>(m03, m14, 0.0f);
+                    float r2_f = round_bf16_f32(copysign_xor_f32(amin_star_f32_t<ALGO>(m_oth2, fabsf(q5), offset) * damping, s_tot ^ f32_to_u32(q2)));
+                    float r5_f = round_bf16_f32(copysign_xor_f32(amin_star_f32_t<ALGO>(m_oth2, fabsf(q2), offset) * damping, s_tot ^ f32_to_u32(q5)));
 
                     R6[l][0] = pack_bf16x2(f32_to_bf16_rne(r0_f), f32_to_bf16_rne(r1_f));
                     R6[l][1] = pack_bf16x2(f32_to_bf16_rne(r2_f), f32_to_bf16_rne(r3_f));
@@ -407,9 +470,9 @@ ldpc_ar4ja_bf16_kernel(
 
                     uint32_t s_tot = f32_to_u32(q0) ^ f32_to_u32(q1) ^ f32_to_u32(q2);
 
-                    float r0_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(fabsf(q1), fabsf(q2)) * damping, s_tot ^ f32_to_u32(q0)));
-                    float r1_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(fabsf(q0), fabsf(q2)) * damping, s_tot ^ f32_to_u32(q1)));
-                    float r2_f = round_bf16_f32(copysign_xor_f32(amin_star_f32(fabsf(q0), fabsf(q1)) * damping, s_tot ^ f32_to_u32(q2)));
+                    float r0_f = round_bf16_f32(copysign_xor_f32(amin_star_f32_t<ALGO>(fabsf(q1), fabsf(q2), offset) * damping, s_tot ^ f32_to_u32(q0)));
+                    float r1_f = round_bf16_f32(copysign_xor_f32(amin_star_f32_t<ALGO>(fabsf(q0), fabsf(q2), offset) * damping, s_tot ^ f32_to_u32(q1)));
+                    float r2_f = round_bf16_f32(copysign_xor_f32(amin_star_f32_t<ALGO>(fabsf(q0), fabsf(q1), offset) * damping, s_tot ^ f32_to_u32(q2)));
 
                     R3[l][0] = pack_bf16x2(f32_to_bf16_rne(r0_f), f32_to_bf16_rne(r1_f));
                     R3[l][1] = static_cast<uint32_t>(f32_to_bf16_rne(r2_f));
@@ -500,15 +563,19 @@ ldpc_ar4ja_bf16_kernel(
 // ============================================================================
 // KERNEL 2: Pure IEEE FP32 (10.24 KB SMEM + 60 float R regs, 1 CW / Block)
 // ============================================================================
+template <int ALGO>
 __global__ void __launch_bounds__(128, 4)
 ldpc_ar4ja_fp32_kernel(
     float mu_llr,
     float sigma_llr,
     float damping,
+    float offset,
+    float ch_clip,
     uint32_t max_iter,
     uint64_t max_blocks,
     uint64_t min_fe,
     uint64_t global_seed,
+    uint64_t cw_offset,
     SimCounters* __restrict__ counters,
     float* __restrict__ verify_llrs,
     uint32_t* __restrict__ verify_iters,
@@ -575,16 +642,23 @@ ldpc_ar4ja_fp32_kernel(
                     smem_L[k * 128 + tid] = src[k * 128 + tid];
                 }
             } else {
-                const uint32_t cw_lo = static_cast<uint32_t>(cw_id & 0xFFFFFFFFull);
-                const uint32_t cw_hi = static_cast<uint32_t>(cw_id >> 32);
+                const uint64_t gid = cw_offset + cw_id;
+                const uint32_t cw_lo = static_cast<uint32_t>(gid & 0xFFFFFFFFull);
+                const uint32_t cw_hi = static_cast<uint32_t>(gid >> 32);
                 #pragma unroll
                 for (int b = 0; b < 8; ++b) {
                     Uint4x32 rnd = philox4x32_10(cw_lo, cw_hi, static_cast<uint32_t>(tid),
                                                  static_cast<uint32_t>(b), seed_lo, seed_hi);
                     float g0, g1;
                     box_muller_pair_64bit(rnd.x, rnd.y, rnd.z, g0, g1);
-                    smem_L[(b * 2 + 0) * 128 + tid] = mu_llr + sigma_llr * g0;
-                    smem_L[(b * 2 + 1) * 128 + tid] = mu_llr + sigma_llr * g1;
+                    float v0_ch = mu_llr + sigma_llr * g0;
+                    float v1_ch = mu_llr + sigma_llr * g1;
+                    if (ch_clip > 0.0f) {
+                        v0_ch = fminf(fmaxf(v0_ch, -ch_clip), ch_clip);
+                        v1_ch = fminf(fmaxf(v1_ch, -ch_clip), ch_clip);
+                    }
+                    smem_L[(b * 2 + 0) * 128 + tid] = v0_ch;
+                    smem_L[(b * 2 + 1) * 128 + tid] = v1_ch;
                 }
                 #pragma unroll
                 for (int p = 16; p < 20; ++p) {
@@ -629,21 +703,21 @@ ldpc_ar4ja_fp32_kernel(
                                    ^ (f32_to_u32(q1) ^ f32_to_u32(q4))
                                    ^ (f32_to_u32(q2) ^ f32_to_u32(q5));
 
-                    float m03 = amin_star_f32(fabsf(q0), fabsf(q3));
-                    float m14 = amin_star_f32(fabsf(q1), fabsf(q4));
-                    float m25 = amin_star_f32(fabsf(q2), fabsf(q5));
+                    float m03 = amin_star_f32_t<ALGO>(fabsf(q0), fabsf(q3), 0.0f);
+                    float m14 = amin_star_f32_t<ALGO>(fabsf(q1), fabsf(q4), 0.0f);
+                    float m25 = amin_star_f32_t<ALGO>(fabsf(q2), fabsf(q5), 0.0f);
 
-                    float m_oth0 = amin_star_f32(m14, m25);
-                    float r0_f = copysign_xor_f32(amin_star_f32(m_oth0, fabsf(q3)) * damping, s_tot ^ f32_to_u32(q0));
-                    float r3_f = copysign_xor_f32(amin_star_f32(m_oth0, fabsf(q0)) * damping, s_tot ^ f32_to_u32(q3));
+                    float m_oth0 = amin_star_f32_t<ALGO>(m14, m25, 0.0f);
+                    float r0_f = copysign_xor_f32(amin_star_f32_t<ALGO>(m_oth0, fabsf(q3), offset) * damping, s_tot ^ f32_to_u32(q0));
+                    float r3_f = copysign_xor_f32(amin_star_f32_t<ALGO>(m_oth0, fabsf(q0), offset) * damping, s_tot ^ f32_to_u32(q3));
 
-                    float m_oth1 = amin_star_f32(m03, m25);
-                    float r1_f = copysign_xor_f32(amin_star_f32(m_oth1, fabsf(q4)) * damping, s_tot ^ f32_to_u32(q1));
-                    float r4_f = copysign_xor_f32(amin_star_f32(m_oth1, fabsf(q1)) * damping, s_tot ^ f32_to_u32(q4));
+                    float m_oth1 = amin_star_f32_t<ALGO>(m03, m25, 0.0f);
+                    float r1_f = copysign_xor_f32(amin_star_f32_t<ALGO>(m_oth1, fabsf(q4), offset) * damping, s_tot ^ f32_to_u32(q1));
+                    float r4_f = copysign_xor_f32(amin_star_f32_t<ALGO>(m_oth1, fabsf(q1), offset) * damping, s_tot ^ f32_to_u32(q4));
 
-                    float m_oth2 = amin_star_f32(m03, m14);
-                    float r2_f = copysign_xor_f32(amin_star_f32(m_oth2, fabsf(q5)) * damping, s_tot ^ f32_to_u32(q2));
-                    float r5_f = copysign_xor_f32(amin_star_f32(m_oth2, fabsf(q2)) * damping, s_tot ^ f32_to_u32(q5));
+                    float m_oth2 = amin_star_f32_t<ALGO>(m03, m14, 0.0f);
+                    float r2_f = copysign_xor_f32(amin_star_f32_t<ALGO>(m_oth2, fabsf(q5), offset) * damping, s_tot ^ f32_to_u32(q2));
+                    float r5_f = copysign_xor_f32(amin_star_f32_t<ALGO>(m_oth2, fabsf(q2), offset) * damping, s_tot ^ f32_to_u32(q5));
 
                     R6[l][0] = r0_f; R6[l][1] = r1_f; R6[l][2] = r2_f;
                     R6[l][3] = r3_f; R6[l][4] = r4_f; R6[l][5] = r5_f;
@@ -675,9 +749,9 @@ ldpc_ar4ja_fp32_kernel(
 
                     uint32_t s_tot = f32_to_u32(q0) ^ f32_to_u32(q1) ^ f32_to_u32(q2);
 
-                    float r0_f = copysign_xor_f32(amin_star_f32(fabsf(q1), fabsf(q2)) * damping, s_tot ^ f32_to_u32(q0));
-                    float r1_f = copysign_xor_f32(amin_star_f32(fabsf(q0), fabsf(q2)) * damping, s_tot ^ f32_to_u32(q1));
-                    float r2_f = copysign_xor_f32(amin_star_f32(fabsf(q0), fabsf(q1)) * damping, s_tot ^ f32_to_u32(q2));
+                    float r0_f = copysign_xor_f32(amin_star_f32_t<ALGO>(fabsf(q1), fabsf(q2), offset) * damping, s_tot ^ f32_to_u32(q0));
+                    float r1_f = copysign_xor_f32(amin_star_f32_t<ALGO>(fabsf(q0), fabsf(q2), offset) * damping, s_tot ^ f32_to_u32(q1));
+                    float r2_f = copysign_xor_f32(amin_star_f32_t<ALGO>(fabsf(q0), fabsf(q1), offset) * damping, s_tot ^ f32_to_u32(q2));
 
                     R3[l][0] = r0_f; R3[l][1] = r1_f; R3[l][2] = r2_f;
 
@@ -769,16 +843,19 @@ ldpc_ar4ja_fp32_kernel(
 // 2 independent codewords processed simultaneously per 128-thread block with
 // per-lane convergence latching (zero post-convergence error measurement).
 // ============================================================================
-template <bool VERIFY>
+template <bool VERIFY, int ALGO>
 __global__ void __launch_bounds__(128, 4)
 ldpc_ar4ja_fp16x2_kernel(
     float mu_llr,
     float sigma_llr,
     float damping,
+    float offset,
+    float ch_clip,
     uint32_t max_iter,
     uint64_t max_blocks,
     uint64_t min_fe,
     uint64_t global_seed,
+    uint64_t cw_offset,
     SimCounters* __restrict__ counters,
     __half2* __restrict__ verify_llrs,
     uint32_t* __restrict__ verify_iters,
@@ -791,6 +868,7 @@ ldpc_ar4ja_fp16x2_kernel(
     const uint32_t seed_lo = static_cast<uint32_t>(global_seed & 0xFFFFFFFFull);
     const uint32_t seed_hi = static_cast<uint32_t>(global_seed >> 32);
     const __half2 h_damp   = __float2half2_rn(damping);
+    const __half2 h_off    = __float2half2_rn(offset);
     const __half2 h_zero   = __float2half2_rn(0.0f);
     const __half2 h_pos512 = __float2half2_rn(512.0f);
     const __half2 h_neg512 = __float2half2_rn(-512.0f);
@@ -852,10 +930,12 @@ ldpc_ar4ja_fp16x2_kernel(
                     smem_L[k * 128 + tid] = src[k * 128 + tid];
                 }
             } else {
-                const uint32_t cw0_lo = static_cast<uint32_t>(cw_id & 0xFFFFFFFFull);
-                const uint32_t cw0_hi = static_cast<uint32_t>(cw_id >> 32);
-                const uint32_t cw1_lo = static_cast<uint32_t>((cw_id + 1) & 0xFFFFFFFFull);
-                const uint32_t cw1_hi = static_cast<uint32_t>((cw_id + 1) >> 32);
+                const uint64_t gid0 = cw_offset + cw_id;
+                const uint64_t gid1 = gid0 + 1;
+                const uint32_t cw0_lo = static_cast<uint32_t>(gid0 & 0xFFFFFFFFull);
+                const uint32_t cw0_hi = static_cast<uint32_t>(gid0 >> 32);
+                const uint32_t cw1_lo = static_cast<uint32_t>(gid1 & 0xFFFFFFFFull);
+                const uint32_t cw1_hi = static_cast<uint32_t>(gid1 >> 32);
 
                 #pragma unroll
                 for (int b = 0; b < 8; ++b) {
@@ -866,8 +946,16 @@ ldpc_ar4ja_fp16x2_kernel(
                     float a0, a1, b0, b1;
                     box_muller_pair_64bit(r0.x, r0.y, r0.z, a0, a1);
                     box_muller_pair_64bit(r1.x, r1.y, r1.z, b0, b1);
-                    smem_L[(b * 2 + 0) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a0, mu_llr + sigma_llr * b0);
-                    smem_L[(b * 2 + 1) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a1, mu_llr + sigma_llr * b1);
+                    float va0 = mu_llr + sigma_llr * a0, vb0 = mu_llr + sigma_llr * b0;
+                    float va1 = mu_llr + sigma_llr * a1, vb1 = mu_llr + sigma_llr * b1;
+                    if (ch_clip > 0.0f) {
+                        va0 = fminf(fmaxf(va0, -ch_clip), ch_clip);
+                        vb0 = fminf(fmaxf(vb0, -ch_clip), ch_clip);
+                        va1 = fminf(fmaxf(va1, -ch_clip), ch_clip);
+                        vb1 = fminf(fmaxf(vb1, -ch_clip), ch_clip);
+                    }
+                    smem_L[(b * 2 + 0) * 128 + tid] = __floats2half2_rn(va0, vb0);
+                    smem_L[(b * 2 + 1) * 128 + tid] = __floats2half2_rn(va1, vb1);
                 }
                 #pragma unroll
                 for (int p = 16; p < 20; ++p) {
@@ -914,21 +1002,21 @@ ldpc_ar4ja_fp16x2_kernel(
                                    ^ (h2_to_u32(q1) ^ h2_to_u32(q4))
                                    ^ (h2_to_u32(q2) ^ h2_to_u32(q5));
 
-                    __half2 m03 = amin_star_h2(__habs2(q0), __habs2(q3));
-                    __half2 m14 = amin_star_h2(__habs2(q1), __habs2(q4));
-                    __half2 m25 = amin_star_h2(__habs2(q2), __habs2(q5));
+                    __half2 m03 = amin_star_h2_t<ALGO>(__habs2(q0), __habs2(q3), h_zero);
+                    __half2 m14 = amin_star_h2_t<ALGO>(__habs2(q1), __habs2(q4), h_zero);
+                    __half2 m25 = amin_star_h2_t<ALGO>(__habs2(q2), __habs2(q5), h_zero);
 
-                    __half2 m_oth0 = amin_star_h2(m14, m25);
-                    __half2 r0_h = copysign_xor_h2(__hmul2(amin_star_h2(m_oth0, __habs2(q3)), h_damp), s_tot ^ h2_to_u32(q0));
-                    __half2 r3_h = copysign_xor_h2(__hmul2(amin_star_h2(m_oth0, __habs2(q0)), h_damp), s_tot ^ h2_to_u32(q3));
+                    __half2 m_oth0 = amin_star_h2_t<ALGO>(m14, m25, h_zero);
+                    __half2 r0_h = copysign_xor_h2(__hmul2(amin_star_h2_t<ALGO>(m_oth0, __habs2(q3), h_off), h_damp), s_tot ^ h2_to_u32(q0));
+                    __half2 r3_h = copysign_xor_h2(__hmul2(amin_star_h2_t<ALGO>(m_oth0, __habs2(q0), h_off), h_damp), s_tot ^ h2_to_u32(q3));
 
-                    __half2 m_oth1 = amin_star_h2(m03, m25);
-                    __half2 r1_h = copysign_xor_h2(__hmul2(amin_star_h2(m_oth1, __habs2(q4)), h_damp), s_tot ^ h2_to_u32(q1));
-                    __half2 r4_h = copysign_xor_h2(__hmul2(amin_star_h2(m_oth1, __habs2(q1)), h_damp), s_tot ^ h2_to_u32(q4));
+                    __half2 m_oth1 = amin_star_h2_t<ALGO>(m03, m25, h_zero);
+                    __half2 r1_h = copysign_xor_h2(__hmul2(amin_star_h2_t<ALGO>(m_oth1, __habs2(q4), h_off), h_damp), s_tot ^ h2_to_u32(q1));
+                    __half2 r4_h = copysign_xor_h2(__hmul2(amin_star_h2_t<ALGO>(m_oth1, __habs2(q1), h_off), h_damp), s_tot ^ h2_to_u32(q4));
 
-                    __half2 m_oth2 = amin_star_h2(m03, m14);
-                    __half2 r2_h = copysign_xor_h2(__hmul2(amin_star_h2(m_oth2, __habs2(q5)), h_damp), s_tot ^ h2_to_u32(q2));
-                    __half2 r5_h = copysign_xor_h2(__hmul2(amin_star_h2(m_oth2, __habs2(q2)), h_damp), s_tot ^ h2_to_u32(q5));
+                    __half2 m_oth2 = amin_star_h2_t<ALGO>(m03, m14, h_zero);
+                    __half2 r2_h = copysign_xor_h2(__hmul2(amin_star_h2_t<ALGO>(m_oth2, __habs2(q5), h_off), h_damp), s_tot ^ h2_to_u32(q2));
+                    __half2 r5_h = copysign_xor_h2(__hmul2(amin_star_h2_t<ALGO>(m_oth2, __habs2(q2), h_off), h_damp), s_tot ^ h2_to_u32(q5));
 
                     R6[l][0] = r0_h; R6[l][1] = r1_h; R6[l][2] = r2_h;
                     R6[l][3] = r3_h; R6[l][4] = r4_h; R6[l][5] = r5_h;
@@ -960,9 +1048,9 @@ ldpc_ar4ja_fp16x2_kernel(
 
                     uint32_t s_tot = h2_to_u32(q0) ^ h2_to_u32(q1) ^ h2_to_u32(q2);
 
-                    __half2 r0_h = copysign_xor_h2(__hmul2(amin_star_h2(__habs2(q1), __habs2(q2)), h_damp), s_tot ^ h2_to_u32(q0));
-                    __half2 r1_h = copysign_xor_h2(__hmul2(amin_star_h2(__habs2(q0), __habs2(q2)), h_damp), s_tot ^ h2_to_u32(q1));
-                    __half2 r2_h = copysign_xor_h2(__hmul2(amin_star_h2(__habs2(q0), __habs2(q1)), h_damp), s_tot ^ h2_to_u32(q2));
+                    __half2 r0_h = copysign_xor_h2(__hmul2(amin_star_h2_t<ALGO>(__habs2(q1), __habs2(q2), h_off), h_damp), s_tot ^ h2_to_u32(q0));
+                    __half2 r1_h = copysign_xor_h2(__hmul2(amin_star_h2_t<ALGO>(__habs2(q0), __habs2(q2), h_off), h_damp), s_tot ^ h2_to_u32(q1));
+                    __half2 r2_h = copysign_xor_h2(__hmul2(amin_star_h2_t<ALGO>(__habs2(q0), __habs2(q1), h_off), h_damp), s_tot ^ h2_to_u32(q2));
 
                     R3[l][0] = r0_h; R3[l][1] = r1_h; R3[l][2] = r2_h;
 
@@ -1474,7 +1562,7 @@ static int run_verification(float damping, uint64_t seed) {
 
         for (uint32_t max_it : iter_tests) {
             CUDA_CHECK(cudaMemcpy(d_bf16, init_bf16.data(), init_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
-            ldpc_ar4ja_bf16_kernel<<<NUM_CW, 128>>>(mu, sigma, damping, max_it, NUM_CW, NUM_CW, seed,
+            ldpc_ar4ja_bf16_kernel<ALGO_AMIN2><<<NUM_CW, 128>>>(mu, sigma, damping, 0.0f, 0.0f, max_it, NUM_CW, NUM_CW, seed, 0ull,
                                                     d_cnt, d_bf16, d_iters, d_fe, d_be);
             CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -1504,7 +1592,7 @@ static int run_verification(float damping, uint64_t seed) {
             if (bf16_mismatches || meta_mismatches) total_failures++;
 
             CUDA_CHECK(cudaMemcpy(d_fp32, init_fp32.data(), init_fp32.size() * sizeof(float), cudaMemcpyHostToDevice));
-            ldpc_ar4ja_fp32_kernel<<<NUM_CW, 128>>>(mu, sigma, damping, max_it, NUM_CW, NUM_CW, seed,
+            ldpc_ar4ja_fp32_kernel<ALGO_AMIN2><<<NUM_CW, 128>>>(mu, sigma, damping, 0.0f, 0.0f, max_it, NUM_CW, NUM_CW, seed, 0ull,
                                                     d_cnt, d_fp32, d_iters, d_fe, d_be);
             CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -1544,7 +1632,7 @@ static int run_verification(float damping, uint64_t seed) {
                 }
             }
             CUDA_CHECK(cudaMemcpy(d_h2, init_h2.data(), init_h2.size() * sizeof(__half2), cudaMemcpyHostToDevice));
-            ldpc_ar4ja_fp16x2_kernel<true><<<NUM_CW / 2, 128>>>(mu, sigma, damping, max_it, NUM_CW, NUM_CW, seed,
+            ldpc_ar4ja_fp16x2_kernel<true, ALGO_AMIN2><<<NUM_CW / 2, 128>>>(mu, sigma, damping, 0.0f, 0.0f, max_it, NUM_CW, NUM_CW, seed, 0ull,
                                                                 d_cnt, d_h2, d_iters, d_fe, d_be);
             CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -1612,15 +1700,64 @@ struct PointResult {
     double wall_s;
 };
 
+template <int ALGO>
+static void launch_mode_kernel(
+    const std::string& mode, int grid_blocks,
+    float mu, float sigma, float damping, float offset, float ch_clip,
+    uint32_t max_iter, uint64_t slice_blocks, uint64_t rem_fe,
+    uint64_t seed, uint64_t cw_offset, SimCounters* d_cnt
+) {
+    if (mode == "bf16") {
+        ldpc_ar4ja_bf16_kernel<ALGO><<<grid_blocks, 128>>>(
+            mu, sigma, damping, offset, ch_clip, max_iter, slice_blocks, rem_fe, seed, cw_offset,
+            d_cnt, nullptr, nullptr, nullptr, nullptr);
+    } else if (mode == "fp32") {
+        ldpc_ar4ja_fp32_kernel<ALGO><<<grid_blocks, 128>>>(
+            mu, sigma, damping, offset, ch_clip, max_iter, slice_blocks, rem_fe, seed, cw_offset,
+            d_cnt, nullptr, nullptr, nullptr, nullptr);
+    } else {
+        ldpc_ar4ja_fp16x2_kernel<false, ALGO><<<grid_blocks, 128>>>(
+            mu, sigma, damping, offset, ch_clip, max_iter, slice_blocks, rem_fe, seed, cw_offset,
+            d_cnt, nullptr, nullptr, nullptr, nullptr);
+    }
+}
+
+template <int ALGO>
+static int query_blocks_per_sm_t(const std::string& mode) {
+    int bpsm = 0;
+    if (mode == "bf16") {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, ldpc_ar4ja_bf16_kernel<ALGO>, 128, 0));
+    } else if (mode == "fp32") {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, ldpc_ar4ja_fp32_kernel<ALGO>, 128, 0));
+    } else {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, ldpc_ar4ja_fp16x2_kernel<false, ALGO>, 128, 0));
+    }
+    return bpsm;
+}
+
+static int query_blocks_per_sm(const std::string& mode, int algo) {
+    switch (algo) {
+        case ALGO_AMIN3:  return query_blocks_per_sm_t<ALGO_AMIN3>(mode);
+        case ALGO_MINSUM: return query_blocks_per_sm_t<ALGO_MINSUM>(mode);
+        case ALGO_EXACT:  return query_blocks_per_sm_t<ALGO_EXACT>(mode);
+        default:          return query_blocks_per_sm_t<ALGO_AMIN2>(mode);
+    }
+}
+
 static PointResult run_snr_point(
     const std::string& mode,
+    int algo,
     double ebn0_db,
     uint64_t max_blocks,
     uint64_t min_fe,
     uint32_t max_iter,
     float damping,
+    float offset,
+    float ch_clip,
     uint64_t seed,
-    int num_sms
+    int num_sms,
+    bool stream_json,
+    double max_sec_per_point
 ) {
     double snr_lin = std::pow(10.0, ebn0_db / 10.0);
     float mu    = static_cast<float>(2.0 * snr_lin);
@@ -1628,44 +1765,90 @@ static PointResult run_snr_point(
 
     SimCounters* d_cnt = nullptr;
     CUDA_CHECK(cudaMalloc(&d_cnt, sizeof(SimCounters)));
-    CUDA_CHECK(cudaMemset(d_cnt, 0, sizeof(SimCounters)));
 
-    int blocks_per_sm = 0;
-    if (mode == "bf16") {
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_bf16_kernel, 128, 0));
-    } else if (mode == "fp32") {
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_fp32_kernel, 128, 0));
-    } else {
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_fp16x2_kernel<false>, 128, 0));
-    }
+    int blocks_per_sm = query_blocks_per_sm(mode, algo);
     int grid_blocks = std::max(1, num_sms * std::max(1, blocks_per_sm));
 
-    auto t0 = std::chrono::steady_clock::now();
-    if (mode == "bf16") {
-        ldpc_ar4ja_bf16_kernel<<<grid_blocks, 128>>>(mu, sigma, damping, max_iter, max_blocks, min_fe, seed,
-                                                     d_cnt, nullptr, nullptr, nullptr, nullptr);
-    } else if (mode == "fp32") {
-        ldpc_ar4ja_fp32_kernel<<<grid_blocks, 128>>>(mu, sigma, damping, max_iter, max_blocks, min_fe, seed,
-                                                     d_cnt, nullptr, nullptr, nullptr, nullptr);
-    } else {
-        ldpc_ar4ja_fp16x2_kernel<false><<<grid_blocks, 128>>>(mu, sigma, damping, max_iter, max_blocks, min_fe, seed,
-                                                              d_cnt, nullptr, nullptr, nullptr, nullptr);
+    // In streaming mode, run ~150-200ms slices so UI updates live 5x/sec
+    uint64_t slice_cap = max_blocks;
+    if (stream_json) {
+        if (mode == "fp16x2")      slice_cap = 2000000ull;
+        else if (mode == "fp32")   slice_cap = 1000000ull;
+        else                       slice_cap = 500000ull;
     }
-    CUDA_CHECK(cudaDeviceSynchronize());
-    auto t1 = std::chrono::steady_clock::now();
 
-    SimCounters h_cnt{};
-    CUDA_CHECK(cudaMemcpy(&h_cnt, d_cnt, sizeof(SimCounters), cudaMemcpyDeviceToHost));
+    uint64_t tot_blocks = 0, tot_fe = 0, tot_be = 0, tot_iters = 0;
+    uint64_t cw_offset = 0;
+    auto t0 = std::chrono::steady_clock::now();
+
+    while (tot_blocks < max_blocks && tot_fe < min_fe) {
+        uint64_t rem_blocks = max_blocks - tot_blocks;
+        uint64_t this_slice = (rem_blocks < slice_cap) ? rem_blocks : slice_cap;
+        uint64_t rem_fe = min_fe - tot_fe;
+
+        CUDA_CHECK(cudaMemset(d_cnt, 0, sizeof(SimCounters)));
+        switch (algo) {
+            case ALGO_AMIN3:
+                launch_mode_kernel<ALGO_AMIN3>(mode, grid_blocks, mu, sigma, damping, offset, ch_clip,
+                                               max_iter, this_slice, rem_fe, seed, cw_offset, d_cnt);
+                break;
+            case ALGO_MINSUM:
+                launch_mode_kernel<ALGO_MINSUM>(mode, grid_blocks, mu, sigma, damping, offset, ch_clip,
+                                                max_iter, this_slice, rem_fe, seed, cw_offset, d_cnt);
+                break;
+            case ALGO_EXACT:
+                launch_mode_kernel<ALGO_EXACT>(mode, grid_blocks, mu, sigma, damping, offset, ch_clip,
+                                               max_iter, this_slice, rem_fe, seed, cw_offset, d_cnt);
+                break;
+            default:
+                launch_mode_kernel<ALGO_AMIN2>(mode, grid_blocks, mu, sigma, damping, offset, ch_clip,
+                                               max_iter, this_slice, rem_fe, seed, cw_offset, d_cnt);
+                break;
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        SimCounters h_cnt{};
+        CUDA_CHECK(cudaMemcpy(&h_cnt, d_cnt, sizeof(SimCounters), cudaMemcpyDeviceToHost));
+        tot_blocks += h_cnt.blocks_done;
+        tot_fe     += h_cnt.total_fe;
+        tot_be     += h_cnt.total_be;
+        tot_iters  += h_cnt.total_iters;
+        cw_offset  += this_slice;
+
+        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        bool timed_out = (max_sec_per_point > 0.0 && elapsed >= max_sec_per_point);
+        bool is_done   = (tot_blocks >= max_blocks || tot_fe >= min_fe || timed_out);
+
+        if (stream_json) {
+            double blks = static_cast<double>(tot_blocks);
+            double fer  = (blks > 0) ? static_cast<double>(tot_fe) / blks : 0.0;
+            double ber  = (blks > 0) ? static_cast<double>(tot_be) / (blks * static_cast<double>(K_INFO)) : 0.0;
+            double mit  = (blks > 0) ? static_cast<double>(tot_iters) / blks : 0.0;
+            double msps = (elapsed > 0.0) ? (blks * static_cast<double>(N_TX) / elapsed / 1e6) : 0.0;
+            std::printf("{\"type\":\"%s\",\"ebn0_db\":%.4f,\"blocks\":%llu,\"fe\":%llu,\"be\":%llu,"
+                        "\"fer\":%.8e,\"ber\":%.8e,\"mean_iters\":%.4f,\"msps\":%.2f,\"wall_s\":%.4f,\"done\":%s}\n",
+                        is_done ? "point_done" : "progress",
+                        ebn0_db,
+                        static_cast<unsigned long long>(tot_blocks),
+                        static_cast<unsigned long long>(tot_fe),
+                        static_cast<unsigned long long>(tot_be),
+                        fer, ber, mit, msps, elapsed,
+                        is_done ? "true" : "false");
+            std::fflush(stdout);
+        }
+        if (is_done) break;
+    }
+
     CUDA_CHECK(cudaFree(d_cnt));
 
-    double wall_s = std::chrono::duration<double>(t1 - t0).count();
-    double blks   = static_cast<double>(h_cnt.blocks_done);
-    double fer    = (blks > 0) ? static_cast<double>(h_cnt.total_fe) / blks : 0.0;
-    double ber    = (blks > 0) ? static_cast<double>(h_cnt.total_be) / (blks * static_cast<double>(K_INFO)) : 0.0;
-    double miters = (blks > 0) ? static_cast<double>(h_cnt.total_iters) / blks : 0.0;
+    double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    double blks   = static_cast<double>(tot_blocks);
+    double fer    = (blks > 0) ? static_cast<double>(tot_fe) / blks : 0.0;
+    double ber    = (blks > 0) ? static_cast<double>(tot_be) / (blks * static_cast<double>(K_INFO)) : 0.0;
+    double miters = (blks > 0) ? static_cast<double>(tot_iters) / blks : 0.0;
     double msps   = (wall_s > 0.0) ? (blks * static_cast<double>(N_TX) / wall_s / 1e6) : 0.0;
 
-    return {ebn0_db, h_cnt.blocks_done, h_cnt.total_be, h_cnt.total_fe, ber, fer, miters, msps, wall_s};
+    return {ebn0_db, tot_blocks, tot_be, tot_fe, ber, fer, miters, msps, wall_s};
 }
 
 // ============================================================================
@@ -1821,14 +2004,19 @@ static int run_noise_stats(uint64_t num_samples, uint64_t seed) {
 int main(int argc, char** argv) {
     bool do_verify = false;
     bool do_noise_stats = false;
+    bool stream_json = false;
     uint64_t noise_samples = 100000000ull;
     std::string mode = "bf16";
+    std::string algo_str = "amin2";
     double ebn0_single = 2.0;
     std::string waterfall_spec = "";
     uint64_t max_blocks = 10000000ull;
     uint64_t min_fe = 25ull;
     uint32_t max_iter = 200u;
     float damping = 0.9375f;
+    float offset = 0.0f;
+    float ch_clip = 0.0f;
+    double max_sec_per_point = 0.0;
     uint64_t seed = 0x123456789ABCDEF0ull;
     std::string csv_path = "";
 
@@ -1841,8 +2029,12 @@ int main(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 noise_samples = std::stoull(argv[++i]);
             }
+        } else if (arg == "--stream-json") {
+            stream_json = true;
         } else if (arg == "--mode" && i + 1 < argc) {
             mode = argv[++i];
+        } else if (arg == "--algo" && i + 1 < argc) {
+            algo_str = argv[++i];
         } else if (arg == "--ebn0" && i + 1 < argc) {
             ebn0_single = std::stod(argv[++i]);
         } else if (arg == "--waterfall" && i + 1 < argc) {
@@ -1855,24 +2047,44 @@ int main(int argc, char** argv) {
             max_iter = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--damping" && i + 1 < argc) {
             damping = std::stof(argv[++i]);
+        } else if (arg == "--offset" && i + 1 < argc) {
+            offset = std::stof(argv[++i]);
+        } else if (arg == "--ch-clip" && i + 1 < argc) {
+            ch_clip = std::stof(argv[++i]);
+        } else if (arg == "--max-sec-per-point" && i + 1 < argc) {
+            max_sec_per_point = std::stod(argv[++i]);
         } else if (arg == "--seed" && i + 1 < argc) {
             seed = std::stoull(argv[++i]);
         } else if (arg == "--csv" && i + 1 < argc) {
             csv_path = argv[++i];
         } else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: ./ldpc_gb10 [--verify] [--mode bf16|fp32|fp16x2]\n"
+            std::cout << "Usage: ./ldpc_gb10 [--verify] [--noise-stats N] [--stream-json]\n"
+                      << "                   [--mode bf16|fp32|fp16x2] [--algo amin2|amin3|minsum|exact]\n"
                       << "                   [--ebn0 2.0 | --waterfall start:stop:step | --waterfall a,b,c]\n"
                       << "                   [--max-blocks 10000000] [--min-fe 25] [--max-iter 200]\n"
-                      << "                   [--damping 0.9375] [--seed N] [--csv path.csv]\n";
+                      << "                   [--damping 0.9375] [--offset 0.0] [--ch-clip 0.0]\n"
+                      << "                   [--max-sec-per-point 0] [--seed N] [--csv path.csv]\n";
             return 0;
         }
     }
 
+    int algo = ALGO_AMIN2;
+    if (algo_str == "amin2") algo = ALGO_AMIN2;
+    else if (algo_str == "amin3") algo = ALGO_AMIN3;
+    else if (algo_str == "minsum") algo = ALGO_MINSUM;
+    else if (algo_str == "exact") algo = ALGO_EXACT;
+    else {
+        std::cerr << "Invalid --algo: " << algo_str << " (expected amin2, amin3, minsum, or exact)\n";
+        return 1;
+    }
+
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
-    std::cout << "[GPU] " << prop.name << " | sm_" << prop.major << prop.minor
-              << " | SMs=" << prop.multiProcessorCount
-              << " | SMEM/SM=" << (prop.sharedMemPerMultiprocessor / 1024) << " KB\n";
+    if (!stream_json) {
+        std::cout << "[GPU] " << prop.name << " | sm_" << prop.major << prop.minor
+                  << " | SMs=" << prop.multiProcessorCount
+                  << " | SMEM/SM=" << (prop.sharedMemPerMultiprocessor / 1024) << " KB\n";
+    }
 
     if (do_verify) {
         return run_verification(damping, seed);
@@ -1904,20 +2116,16 @@ int main(int argc, char** argv) {
         snr_points.push_back(ebn0_single);
     }
 
-    int blocks_per_sm = 0;
-    if (mode == "bf16") {
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_bf16_kernel, 128, 0));
-    } else if (mode == "fp32") {
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_fp32_kernel, 128, 0));
-    } else {
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_fp16x2_kernel<false>, 128, 0));
-    }
+    int blocks_per_sm = query_blocks_per_sm(mode, algo);
     int cws_per_blk = (mode == "fp16x2") ? 2 : 1;
-    std::cout << "[CFG] Mode=" << mode
-              << " | Blocks/SM=" << blocks_per_sm
-              << " | Active Blocks=" << (prop.multiProcessorCount * blocks_per_sm)
-              << " | Concurrent CWs=" << (prop.multiProcessorCount * blocks_per_sm * cws_per_blk)
-              << " | MaxIter=" << max_iter << " | Damping=" << damping << "\n";
+    if (!stream_json) {
+        std::cout << "[CFG] Mode=" << mode << " | Algo=" << algo_str
+                  << " | Blocks/SM=" << blocks_per_sm
+                  << " | Active Blocks=" << (prop.multiProcessorCount * blocks_per_sm)
+                  << " | Concurrent CWs=" << (prop.multiProcessorCount * blocks_per_sm * cws_per_blk)
+                  << " | MaxIter=" << max_iter << " | Damping=" << damping
+                  << " | Offset=" << offset << " | ChClip=" << ch_clip << "\n";
+    }
 
     std::ofstream csv_out;
     if (!csv_path.empty()) {
@@ -1930,23 +2138,29 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::cout << "EbN0(dB) |     Blocks |    FE |       BE |        FER |        BER | MeanIter |  Msps (Gsps) |  Wall(s)\n";
-    std::cout << "---------+------------+-------+----------+------------+------------+----------+--------------+---------\n";
+    if (!stream_json) {
+        std::cout << "EbN0(dB) |     Blocks |    FE |       BE |        FER |        BER | MeanIter |  Msps (Gsps) |  Wall(s)\n";
+        std::cout << "---------+------------+-------+----------+------------+------------+----------+--------------+---------\n";
+    }
 
     for (size_t idx = 0; idx < snr_points.size(); ++idx) {
         double snr = snr_points[idx];
         uint64_t pt_seed = seed + idx * 0x9E3779B97F4A7C15ull;
-        PointResult r = run_snr_point(mode, snr, max_blocks, min_fe, max_iter, damping, pt_seed, prop.multiProcessorCount);
+        PointResult r = run_snr_point(mode, algo, snr, max_blocks, min_fe, max_iter,
+                                      damping, offset, ch_clip, pt_seed, prop.multiProcessorCount,
+                                      stream_json, max_sec_per_point);
 
-        std::printf("%8.2f | %10llu | %5llu | %8llu | %10.3e | %10.3e | %8.3f | %7.1f (%4.2f) | %8.3f\n",
-                    r.ebn0_db,
-                    static_cast<unsigned long long>(r.total_blocks),
-                    static_cast<unsigned long long>(r.total_fe),
-                    static_cast<unsigned long long>(r.total_be),
-                    r.fer, r.ber, r.mean_iters,
-                    r.throughput_msps, r.throughput_msps / 1000.0,
-                    r.wall_s);
-        std::fflush(stdout);
+        if (!stream_json) {
+            std::printf("%8.2f | %10llu | %5llu | %8llu | %10.3e | %10.3e | %8.3f | %7.1f (%4.2f) | %8.3f\n",
+                        r.ebn0_db,
+                        static_cast<unsigned long long>(r.total_blocks),
+                        static_cast<unsigned long long>(r.total_fe),
+                        static_cast<unsigned long long>(r.total_be),
+                        r.fer, r.ber, r.mean_iters,
+                        r.throughput_msps, r.throughput_msps / 1000.0,
+                        r.wall_s);
+            std::fflush(stdout);
+        }
 
         if (csv_out.is_open()) {
             csv_out << std::fixed << std::setprecision(2) << r.ebn0_db << ","
