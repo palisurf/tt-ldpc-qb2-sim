@@ -138,22 +138,27 @@ __host__ __device__ __forceinline__ Uint4x32 philox4x32_10(uint32_t c0, uint32_t
     return {c0, c1, c2, c3};
 }
 
-__host__ __device__ __forceinline__ float u32_to_uniform_open01(uint32_t u) {
-    return (static_cast<float>(u >> 8) + 0.5f) * (1.0f / 16777216.0f);
+__host__ __device__ __forceinline__ float u32_to_uniform_angle01(uint32_t u) {
+    // 24-bit open-interval uniform in (0, 1): delta_theta = 3.74e-7 rad
+    return (static_cast<float>(u >> 8) + 0.5f) * 5.960464477539063e-8f; // 2^-24
 }
 
-__host__ __device__ __forceinline__ void box_muller_pair(uint32_t r0, uint32_t r1,
-                                                         float& g0, float& g1) {
-    float u1 = u32_to_uniform_open01(r0);
-    float u2 = u32_to_uniform_open01(r1);
+__host__ __device__ __forceinline__ void box_muller_pair_64bit(
+    uint32_t r0, uint32_t r1, uint32_t r2, float& g0, float& g1
+) {
+    // Combine 64 random bits into normalized IEEE FP32 in [2^-65, 1 - 2^-24].
+    // Max radius = sqrt(-2 * ln(2^-65)) = 9.49 sigma with zero FP64 1:64 stalls.
+    uint64_t u64 = (static_cast<uint64_t>(r0) << 32) | static_cast<uint64_t>(r1);
+    float u1 = fminf((static_cast<float>(u64) + 0.5f) * 5.421010862427522e-20f, 0.99999994f);
+    float u2 = u32_to_uniform_angle01(r2);
 #ifdef __CUDA_ARCH__
-    float rad = sqrtf(-2.0f * __logf(u1));
+    float rad = sqrtf(fmaxf(-2.0f * logf(u1), 0.0f));
     float s, c;
-    __sincosf(6.2831853071795864769f * u2, &s, &c);
+    sincosf(6.2831853071795864769f * u2, &s, &c);
     g0 = rad * c;
     g1 = rad * s;
 #else
-    float rad = std::sqrt(-2.0f * std::log(u1));
+    float rad = std::sqrt(std::max(-2.0f * std::log(u1), 0.0f));
     float theta = 6.2831853071795864769f * u2;
     g0 = rad * std::cos(theta);
     g1 = rad * std::sin(theta);
@@ -304,16 +309,13 @@ ldpc_ar4ja_bf16_kernel(
                 const uint32_t cw_lo = static_cast<uint32_t>(cw_id & 0xFFFFFFFFull);
                 const uint32_t cw_hi = static_cast<uint32_t>(cw_id >> 32);
                 #pragma unroll
-                for (int b = 0; b < 4; ++b) {
+                for (int b = 0; b < 8; ++b) {
                     Uint4x32 rnd = philox4x32_10(cw_lo, cw_hi, static_cast<uint32_t>(tid),
                                                  static_cast<uint32_t>(b), seed_lo, seed_hi);
-                    float g0, g1, g2, g3;
-                    box_muller_pair(rnd.x, rnd.y, g0, g1);
-                    box_muller_pair(rnd.z, rnd.w, g2, g3);
-                    smem_L[(b * 4 + 0) * 128 + tid] = f32_to_bf16_rne(mu_llr + sigma_llr * g0);
-                    smem_L[(b * 4 + 1) * 128 + tid] = f32_to_bf16_rne(mu_llr + sigma_llr * g1);
-                    smem_L[(b * 4 + 2) * 128 + tid] = f32_to_bf16_rne(mu_llr + sigma_llr * g2);
-                    smem_L[(b * 4 + 3) * 128 + tid] = f32_to_bf16_rne(mu_llr + sigma_llr * g3);
+                    float g0, g1;
+                    box_muller_pair_64bit(rnd.x, rnd.y, rnd.z, g0, g1);
+                    smem_L[(b * 2 + 0) * 128 + tid] = f32_to_bf16_rne(mu_llr + sigma_llr * g0);
+                    smem_L[(b * 2 + 1) * 128 + tid] = f32_to_bf16_rne(mu_llr + sigma_llr * g1);
                 }
                 #pragma unroll
                 for (int p = 16; p < 20; ++p) {
@@ -576,16 +578,13 @@ ldpc_ar4ja_fp32_kernel(
                 const uint32_t cw_lo = static_cast<uint32_t>(cw_id & 0xFFFFFFFFull);
                 const uint32_t cw_hi = static_cast<uint32_t>(cw_id >> 32);
                 #pragma unroll
-                for (int b = 0; b < 4; ++b) {
+                for (int b = 0; b < 8; ++b) {
                     Uint4x32 rnd = philox4x32_10(cw_lo, cw_hi, static_cast<uint32_t>(tid),
                                                  static_cast<uint32_t>(b), seed_lo, seed_hi);
-                    float g0, g1, g2, g3;
-                    box_muller_pair(rnd.x, rnd.y, g0, g1);
-                    box_muller_pair(rnd.z, rnd.w, g2, g3);
-                    smem_L[(b * 4 + 0) * 128 + tid] = mu_llr + sigma_llr * g0;
-                    smem_L[(b * 4 + 1) * 128 + tid] = mu_llr + sigma_llr * g1;
-                    smem_L[(b * 4 + 2) * 128 + tid] = mu_llr + sigma_llr * g2;
-                    smem_L[(b * 4 + 3) * 128 + tid] = mu_llr + sigma_llr * g3;
+                    float g0, g1;
+                    box_muller_pair_64bit(rnd.x, rnd.y, rnd.z, g0, g1);
+                    smem_L[(b * 2 + 0) * 128 + tid] = mu_llr + sigma_llr * g0;
+                    smem_L[(b * 2 + 1) * 128 + tid] = mu_llr + sigma_llr * g1;
                 }
                 #pragma unroll
                 for (int p = 16; p < 20; ++p) {
@@ -788,6 +787,8 @@ ldpc_ar4ja_fp16x2_kernel(
     const uint32_t seed_hi = static_cast<uint32_t>(global_seed >> 32);
     const __half2 h_damp   = __float2half2_rn(damping);
     const __half2 h_zero   = __float2half2_rn(0.0f);
+    const __half2 h_pos512 = __float2half2_rn(512.0f);
+    const __half2 h_neg512 = __float2half2_rn(-512.0f);
 
     while (true) {
         __shared__ uint64_t s_cw_base;
@@ -835,20 +836,16 @@ ldpc_ar4ja_fp16x2_kernel(
             const uint32_t cw1_hi = static_cast<uint32_t>((cw_id + 1) >> 32);
 
             #pragma unroll
-            for (int b = 0; b < 4; ++b) {
+            for (int b = 0; b < 8; ++b) {
                 Uint4x32 r0 = philox4x32_10(cw0_lo, cw0_hi, static_cast<uint32_t>(tid),
                                             static_cast<uint32_t>(b), seed_lo, seed_hi);
                 Uint4x32 r1 = philox4x32_10(cw1_lo, cw1_hi, static_cast<uint32_t>(tid),
                                             static_cast<uint32_t>(b), seed_lo, seed_hi);
-                float a0, a1, a2, a3, b0, b1, b2, b3;
-                box_muller_pair(r0.x, r0.y, a0, a1);
-                box_muller_pair(r0.z, r0.w, a2, a3);
-                box_muller_pair(r1.x, r1.y, b0, b1);
-                box_muller_pair(r1.z, r1.w, b2, b3);
-                smem_L[(b * 4 + 0) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a0, mu_llr + sigma_llr * b0);
-                smem_L[(b * 4 + 1) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a1, mu_llr + sigma_llr * b1);
-                smem_L[(b * 4 + 2) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a2, mu_llr + sigma_llr * b2);
-                smem_L[(b * 4 + 3) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a3, mu_llr + sigma_llr * b3);
+                float a0, a1, b0, b1;
+                box_muller_pair_64bit(r0.x, r0.y, r0.z, a0, a1);
+                box_muller_pair_64bit(r1.x, r1.y, r1.z, b0, b1);
+                smem_L[(b * 2 + 0) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a0, mu_llr + sigma_llr * b0);
+                smem_L[(b * 2 + 1) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a1, mu_llr + sigma_llr * b1);
             }
             #pragma unroll
             for (int p = 16; p < 20; ++p) {
@@ -913,12 +910,12 @@ ldpc_ar4ja_fp16x2_kernel(
                     R6[l][0] = r0_h; R6[l][1] = r1_h; R6[l][2] = r2_h;
                     R6[l][3] = r3_h; R6[l][4] = r4_h; R6[l][5] = r5_h;
 
-                    smem_L[v0] = __hadd2(q0, r0_h);
-                    smem_L[v1] = __hadd2(q1, r1_h);
-                    smem_L[v2] = __hadd2(q2, r2_h);
-                    smem_L[v3] = __hadd2(q3, r3_h);
-                    smem_L[v4] = __hadd2(q4, r4_h);
-                    smem_L[v5] = __hadd2(q5, r5_h);
+                    smem_L[v0] = __hmax2(__hmin2(__hadd2(q0, r0_h), h_pos512), h_neg512);
+                    smem_L[v1] = __hmax2(__hmin2(__hadd2(q1, r1_h), h_pos512), h_neg512);
+                    smem_L[v2] = __hmax2(__hmin2(__hadd2(q2, r2_h), h_pos512), h_neg512);
+                    smem_L[v3] = __hmax2(__hmin2(__hadd2(q3, r3_h), h_pos512), h_neg512);
+                    smem_L[v4] = __hmax2(__hmin2(__hadd2(q4, r4_h), h_pos512), h_neg512);
+                    smem_L[v5] = __hmax2(__hmin2(__hadd2(q5, r5_h), h_pos512), h_neg512);
                     __syncthreads();
                 }
 
@@ -946,9 +943,9 @@ ldpc_ar4ja_fp16x2_kernel(
 
                     R3[l][0] = r0_h; R3[l][1] = r1_h; R3[l][2] = r2_h;
 
-                    smem_L[v0] = __hadd2(q0, r0_h);
-                    smem_L[v1] = __hadd2(q1, r1_h);
-                    smem_L[v2] = __hadd2(q2, r2_h);
+                    smem_L[v0] = __hmax2(__hmin2(__hadd2(q0, r0_h), h_pos512), h_neg512);
+                    smem_L[v1] = __hmax2(__hmin2(__hadd2(q1, r1_h), h_pos512), h_neg512);
+                    smem_L[v2] = __hmax2(__hmin2(__hadd2(q2, r2_h), h_pos512), h_neg512);
                     __syncthreads();
                 }
 
@@ -1267,15 +1264,14 @@ static int run_verification(float damping, uint64_t seed) {
         std::vector<uint16_t> init_bf16(NUM_CW * N_VNODES, 0u);
         for (int cw = 0; cw < NUM_CW; ++cw) {
             for (int tid = 0; tid < 128; ++tid) {
-                for (int b = 0; b < 4; ++b) {
+                for (int b = 0; b < 8; ++b) {
                     Uint4x32 rnd = philox4x32_10(static_cast<uint32_t>(cw), 0u,
                                                  static_cast<uint32_t>(tid),
                                                  static_cast<uint32_t>(b), seed_lo, seed_hi);
-                    float g[4];
-                    box_muller_pair(rnd.x, rnd.y, g[0], g[1]);
-                    box_muller_pair(rnd.z, rnd.w, g[2], g[3]);
-                    for (int j = 0; j < 4; ++j) {
-                        int idx = cw * N_VNODES + (b * 4 + j) * 128 + tid;
+                    float g[2];
+                    box_muller_pair_64bit(rnd.x, rnd.y, rnd.z, g[0], g[1]);
+                    for (int j = 0; j < 2; ++j) {
+                        int idx = cw * N_VNODES + (b * 2 + j) * 128 + tid;
                         float val = mu + sigma * g[j];
                         init_fp32[idx] = val;
                         init_bf16[idx] = f32_to_bf16_rne(val);
@@ -1430,8 +1426,160 @@ static PointResult run_snr_point(
     return {ebn0_db, h_cnt.blocks_done, h_cnt.total_be, h_cnt.total_fe, ber, fer, miters, msps, wall_s};
 }
 
+// ============================================================================
+// GPU NOISE STATISTICAL VALIDATION KERNEL (--noise-stats)
+// Validates exact moments & deep Gaussian tail probabilities on GB10
+// ============================================================================
+struct NoiseStatsAccum {
+    double sum1;
+    double sum2;
+    double sum3;
+    double sum4;
+    float  max_abs;
+    unsigned long long cnt_ge3;
+    unsigned long long cnt_ge4;
+    unsigned long long cnt_ge5;
+    unsigned long long cnt_ge589;
+};
+
+__device__ __forceinline__ void atomicMaxFloat(float* addr, float val) {
+    unsigned int* addr_u = reinterpret_cast<unsigned int*>(addr);
+    unsigned int old = *addr_u;
+    unsigned int val_u = __float_as_uint(val);
+    while (val > __uint_as_float(old)) {
+        unsigned int assumed = old;
+        old = atomicCAS(addr_u, assumed, val_u);
+        if (old == assumed) break;
+    }
+}
+
+__global__ void noise_stats_kernel(uint64_t num_pairs, uint64_t seed, NoiseStatsAccum* out) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const uint32_t seed_lo = static_cast<uint32_t>(seed & 0xFFFFFFFFull);
+    const uint32_t seed_hi = static_cast<uint32_t>(seed >> 32);
+
+    double s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0;
+    float mx = 0.0f;
+    unsigned long long c3 = 0, c4 = 0, c5 = 0, c589 = 0;
+
+    for (uint64_t p = idx; p < num_pairs; p += stride) {
+        uint32_t p_lo = static_cast<uint32_t>(p & 0xFFFFFFFFull);
+        uint32_t p_hi = static_cast<uint32_t>(p >> 32);
+        Uint4x32 rnd = philox4x32_10(p_lo, p_hi, 0x5A5A5A5Au, 0u, seed_lo, seed_hi);
+        float g0, g1;
+        box_muller_pair_64bit(rnd.x, rnd.y, rnd.z, g0, g1);
+
+        float vals[2] = {g0, g1};
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            double x = static_cast<double>(vals[k]);
+            double x2 = x * x;
+            s1 += x;
+            s2 += x2;
+            s3 += x2 * x;
+            s4 += x2 * x2;
+            float ax = fabsf(vals[k]);
+            if (ax > mx) mx = ax;
+            if (ax >= 3.0f)   c3++;
+            if (ax >= 4.0f)   c4++;
+            if (ax >= 5.0f)   c5++;
+            if (ax >= 5.89f)  c589++;
+        }
+    }
+
+    // Block-level reduction in shared memory
+    __shared__ double sh1[256], sh2[256], sh3[256], sh4[256];
+    __shared__ float sh_mx[256];
+    __shared__ unsigned long long sh_c3[256], sh_c4[256], sh_c5[256], sh_c589[256];
+    int t = threadIdx.x;
+    sh1[t] = s1; sh2[t] = s2; sh3[t] = s3; sh4[t] = s4;
+    sh_mx[t] = mx;
+    sh_c3[t] = c3; sh_c4[t] = c4; sh_c5[t] = c5; sh_c589[t] = c589;
+    __syncthreads();
+
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (t < off) {
+            sh1[t] += sh1[t + off];
+            sh2[t] += sh2[t + off];
+            sh3[t] += sh3[t + off];
+            sh4[t] += sh4[t + off];
+            if (sh_mx[t + off] > sh_mx[t]) sh_mx[t] = sh_mx[t + off];
+            sh_c3[t]   += sh_c3[t + off];
+            sh_c4[t]   += sh_c4[t + off];
+            sh_c5[t]   += sh_c5[t + off];
+            sh_c589[t] += sh_c589[t + off];
+        }
+        __syncthreads();
+    }
+
+    if (t == 0) {
+        atomicAdd(&out->sum1, sh1[0]);
+        atomicAdd(&out->sum2, sh2[0]);
+        atomicAdd(&out->sum3, sh3[0]);
+        atomicAdd(&out->sum4, sh4[0]);
+        atomicMaxFloat(&out->max_abs, sh_mx[0]);
+        atomicAdd(&out->cnt_ge3, sh_c3[0]);
+        atomicAdd(&out->cnt_ge4, sh_c4[0]);
+        atomicAdd(&out->cnt_ge5, sh_c5[0]);
+        atomicAdd(&out->cnt_ge589, sh_c589[0]);
+    }
+}
+
+static int run_noise_stats(uint64_t num_samples, uint64_t seed) {
+    uint64_t num_pairs = (num_samples + 1) / 2;
+    uint64_t actual_n  = num_pairs * 2;
+    NoiseStatsAccum* d_out = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_out, sizeof(NoiseStatsAccum)));
+    CUDA_CHECK(cudaMemset(d_out, 0, sizeof(NoiseStatsAccum)));
+
+    auto t0 = std::chrono::steady_clock::now();
+    noise_stats_kernel<<<192, 256>>>(num_pairs, seed, d_out);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto t1 = std::chrono::steady_clock::now();
+
+    NoiseStatsAccum h{};
+    CUDA_CHECK(cudaMemcpy(&h, d_out, sizeof(NoiseStatsAccum), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaFree(d_out));
+
+    double n = static_cast<double>(actual_n);
+    double mean = h.sum1 / n;
+    double m2 = h.sum2 / n - mean * mean;
+    double sd = std::sqrt(m2);
+    double m3 = (h.sum3 / n) - 3.0 * mean * (h.sum2 / n) + 2.0 * mean * mean * mean;
+    double skew = m3 / (sd * sd * sd);
+    double m4 = (h.sum4 / n) - 4.0 * mean * (h.sum3 / n) + 6.0 * mean * mean * (h.sum2 / n) - 3.0 * mean * mean * mean * mean;
+    double ex_kurt = (m4 / (m2 * m2)) - 3.0;
+    double sec = std::chrono::duration<double>(t1 - t0).count();
+
+    auto theory_tail = [](double k) { return std::erfc(k / std::sqrt(2.0)); };
+
+    std::cout << "================================================================\n";
+    std::cout << " GB10 AWGN STATISTICAL & DEEP-TAIL VALIDATION (Philox-4x32-10 + 64b BM)\n";
+    std::cout << " Samples: " << actual_n << " | Time: " << std::fixed << std::setprecision(4) << sec
+              << " s (" << std::setprecision(2) << (n / sec / 1e9) << " Gsamples/s)\n";
+    std::cout << "================================================================\n";
+    std::printf("  Mean            : %+.6e (theory: 0.000000)\n", mean);
+    std::printf("  Variance        : %.6f      (theory: 1.000000)\n", m2);
+    std::printf("  Skewness        : %+.6e (theory: 0.000000)\n", skew);
+    std::printf("  Excess Kurtosis : %+.6e (theory: 0.000000)\n", ex_kurt);
+    std::printf("  Max |Z| Observed: %.4f sigma  (theoretical ceiling: 9.49 sigma)\n", h.max_abs);
+    std::printf("  P(|Z| >= 3.00)  : %.6e (count=%llu | theory=%.6e)\n",
+                h.cnt_ge3 / n, h.cnt_ge3, theory_tail(3.0));
+    std::printf("  P(|Z| >= 4.00)  : %.6e (count=%llu | theory=%.6e)\n",
+                h.cnt_ge4 / n, h.cnt_ge4, theory_tail(4.0));
+    std::printf("  P(|Z| >= 5.00)  : %.6e (count=%llu | theory=%.6e)\n",
+                h.cnt_ge5 / n, h.cnt_ge5, theory_tail(5.0));
+    std::printf("  P(|Z| >= 5.89)  : %.6e (count=%llu | theory=%.6e)\n",
+                h.cnt_ge589 / n, h.cnt_ge589, theory_tail(5.89));
+    std::cout << "================================================================\n";
+    return 0;
+}
+
 int main(int argc, char** argv) {
     bool do_verify = false;
+    bool do_noise_stats = false;
+    uint64_t noise_samples = 100000000ull;
     std::string mode = "bf16";
     double ebn0_single = 2.0;
     std::string waterfall_spec = "";
@@ -1446,6 +1594,11 @@ int main(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--verify") {
             do_verify = true;
+        } else if (arg == "--noise-stats") {
+            do_noise_stats = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                noise_samples = std::stoull(argv[++i]);
+            }
         } else if (arg == "--mode" && i + 1 < argc) {
             mode = argv[++i];
         } else if (arg == "--ebn0" && i + 1 < argc) {
@@ -1481,6 +1634,9 @@ int main(int argc, char** argv) {
 
     if (do_verify) {
         return run_verification(damping, seed);
+    }
+    if (do_noise_stats) {
+        return run_noise_stats(noise_samples, seed);
     }
 
     if (mode != "bf16" && mode != "fp32" && mode != "fp16x2") {
