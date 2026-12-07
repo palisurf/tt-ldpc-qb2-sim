@@ -217,9 +217,10 @@ Compiled with `/usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_121 --ptxas-opti
 ## 7. Gatekeeper Verification & Empirical Benchmarks
 
 ### 7.1 Differential CPU-vs-GPU Gatekeeper (`./ldpc_gb10 --verify`)
-Evaluated on 64 codewords at $E_b/N_0 \in \{1.4, 2.0\}\text{ dB}$ for `max_iter` $\in \{1, 5, 200\}$ ($\beta = 0.9375$):
+Evaluated on 64 codewords at $E_b/N_0 \in \{1.4, 2.0\}\text{ dB}$ for `max_iter` $\in \{1, 5, 200\}$ ($\beta = 0.9375$) across **all 3 execution modes** (18 total gatekeeper tests):
 - **`[BF16-RNE]`:** `0` LLR mismatches out of `163,840` nodes per test, `0` metadata mismatches → **PASS (100% BIT-EXACT)**.
 - **`[FP32]`:** `max_abs_diff = 0.00e+00`, `0` metadata mismatches → **PASS (100% BIT-EXACT)**.
+- **`[FP16x2]`:** `0` LLR mismatches out of `163,840` packed half values per test (including per-lane convergence latching and `±512` saturation clamp), `0` metadata mismatches → **PASS (100% BIT-EXACT)**.
 
 ### 7.2 Three-Mode Benchmark at $E_b/N_0 = 2.00\text{ dB}$ (`min_fe=25`, `max_iter=200`, 64-bit Deep-Tail AWGN)
 
@@ -240,6 +241,18 @@ Saved to `Results/results_cuda_gb10_ar4ja_r12_waterfall.csv`:
 | **2.00** | 10,388,030 | 25 | `2.407e-06` | `1.929e-06`–`2.225e-06` | `6.852` | `26.28 Gsps` | `0.810 s` |
 | **2.10** | 77,274,554 | 25 | `3.235e-07` | `4.454e-07`–`7.033e-07` | `6.458` | `27.45 Gsps` | `5.766 s` |
 | **2.20** | **337,098,822** | 25 | **`7.416e-08`** | **`6.407e-08`** | `6.113` | **`28.57 Gsps`** | **`24.16 s`** |
+
+### 7.4 Independent Throughput, Hardware Profiling (`nsys`), and Roofline Audit
+To verify sustained throughput independently of internal timers and rule out counter inflation or skipped work:
+1. **External OS Stopwatch & Statistical Audit (`100,000,000` fixed blocks @ `2.00 dB`, `fp16x2`):**
+   - Linux `/usr/bin/time -p`: `real 9.46 s` (`user 9.18 s`, `sys 0.28 s` CUDA init) vs. host kernel timer **`9.172 s`** → **`22.33 Gsps`** (`21.65 Gsps` including process startup).
+   - Live `nvidia-smi` telemetry during run: **`96%` GPU util**, **`2,275–2,281 MHz` SM clock**, **`60–63°C`**, **`99–100 W`**.
+   - Statistical ground truth: **`218 FE`** (`FER = 2.180e-06` vs. QB2 certified `2.225e-06`, 2% agreement; `BER = 2.661e-07`, `125.0` bit errors/failing frame; `MeanIter = 6.852`).
+2. **NVIDIA Nsight Systems (`nsys`) Hardware Kernel Audit (`20,000,000` fixed blocks @ `2.00 dB`, `fp16x2`):**
+   - `cuda_gpu_kern_sum` GPU hardware duration: **`1,814,976,544 ns` (`1.81498 s`)** in **1 single kernel launch** (agrees with host `1.815 s` to `5 µs`), yielding **`22.57 Gsps`** (`54 FE`, `FER = 2.700e-06`).
+   - `cuda_gpu_mem_size_sum`: **`0.000 MB`** host↔device traffic during decode (`1.7 µs` memset + `2.9 µs` 40-byte counter readback).
+3. **First-Principles Roofline Physics (`48 SMs × 4 schedulers × 2.275 GHz = 436.8B warp-issue slots/s`):**
+   - `fp16x2` (`22.33 Gsps` = `5.45M pairs/s × ~7.5 pair-iters × 4 warps = 163.5M warp-iters/s`) yields a `2,671`-cycle budget per warp-iteration against `~2,150` executed SASS instructions/iter → **`~0.80 IPC`** per warp scheduler (`fp32`: **`~0.77 IPC`**), well within the `1.0 IPC` hardware ceiling.
 
 ---
 

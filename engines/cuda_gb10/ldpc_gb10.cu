@@ -769,6 +769,7 @@ ldpc_ar4ja_fp32_kernel(
 // 2 independent codewords processed simultaneously per 128-thread block with
 // per-lane convergence latching (zero post-convergence error measurement).
 // ============================================================================
+template <bool VERIFY>
 __global__ void __launch_bounds__(128, 4)
 ldpc_ar4ja_fp16x2_kernel(
     float mu_llr,
@@ -778,7 +779,11 @@ ldpc_ar4ja_fp16x2_kernel(
     uint64_t max_blocks,
     uint64_t min_fe,
     uint64_t global_seed,
-    SimCounters* __restrict__ counters
+    SimCounters* __restrict__ counters,
+    __half2* __restrict__ verify_llrs,
+    uint32_t* __restrict__ verify_iters,
+    uint32_t* __restrict__ verify_fe,
+    uint32_t* __restrict__ verify_be
 ) {
     __shared__ __half2 smem_L[N_VNODES];
 
@@ -791,28 +796,35 @@ ldpc_ar4ja_fp16x2_kernel(
     const __half2 h_neg512 = __float2half2_rn(-512.0f);
 
     while (true) {
-        __shared__ uint64_t s_cw_base;
-        __shared__ int s_stop;
-        if (tid == 0) {
-            unsigned long long cur_fe = atomicAdd(&counters->total_fe, 0ull);
-            if (cur_fe >= min_fe) {
-                s_stop = 1;
-            } else {
-                constexpr unsigned long long CHUNK = 32ull;
-                unsigned long long base = atomicAdd(&counters->blocks_claimed, CHUNK);
-                if (base >= max_blocks) {
+        uint64_t cw_start = 0;
+        uint64_t cw_end   = 0;
+
+        if constexpr (VERIFY) {
+            cw_start = static_cast<uint64_t>(blockIdx.x) * 2ull;
+            cw_end   = cw_start + 2ull;
+        } else {
+            __shared__ uint64_t s_cw_base;
+            __shared__ int s_stop;
+            if (tid == 0) {
+                unsigned long long cur_fe = atomicAdd(&counters->total_fe, 0ull);
+                if (cur_fe >= min_fe) {
                     s_stop = 1;
                 } else {
-                    s_cw_base = base;
-                    s_stop = 0;
+                    constexpr unsigned long long CHUNK = 32ull;
+                    unsigned long long base = atomicAdd(&counters->blocks_claimed, CHUNK);
+                    if (base >= max_blocks) {
+                        s_stop = 1;
+                    } else {
+                        s_cw_base = base;
+                        s_stop = 0;
+                    }
                 }
             }
+            __syncthreads();
+            if (s_stop) return;
+            cw_start = s_cw_base;
+            cw_end   = (cw_start + 32ull < max_blocks) ? (cw_start + 32ull) : max_blocks;
         }
-        __syncthreads();
-        if (s_stop) return;
-
-        uint64_t cw_start = s_cw_base;
-        uint64_t cw_end   = (cw_start + 32ull < max_blocks) ? (cw_start + 32ull) : max_blocks;
 
         uint32_t local_blocks = 0;
         uint32_t local_fe     = 0;
@@ -820,36 +832,47 @@ ldpc_ar4ja_fp16x2_kernel(
         uint32_t local_iters  = 0;
 
         for (uint64_t cw_id = cw_start; cw_id < cw_end; cw_id += 2) {
-            if (cw_id > cw_start) {
-                __shared__ int s_early_fe;
-                if (tid == 0) {
-                    s_early_fe = (atomicAdd(&counters->total_fe, 0ull) >= min_fe) ? 1 : 0;
+            if constexpr (!VERIFY) {
+                if (cw_id > cw_start) {
+                    __shared__ int s_early_fe;
+                    if (tid == 0) {
+                        s_early_fe = (atomicAdd(&counters->total_fe, 0ull) >= min_fe) ? 1 : 0;
+                    }
+                    __syncthreads();
+                    if (s_early_fe) break;
                 }
-                __syncthreads();
-                if (s_early_fe) break;
             }
 
-            const bool has_cw1 = (cw_id + 1 < cw_end);
-            const uint32_t cw0_lo = static_cast<uint32_t>(cw_id & 0xFFFFFFFFull);
-            const uint32_t cw0_hi = static_cast<uint32_t>(cw_id >> 32);
-            const uint32_t cw1_lo = static_cast<uint32_t>((cw_id + 1) & 0xFFFFFFFFull);
-            const uint32_t cw1_hi = static_cast<uint32_t>((cw_id + 1) >> 32);
+            const bool has_cw1 = VERIFY ? true : (cw_id + 1 < cw_end);
 
-            #pragma unroll
-            for (int b = 0; b < 8; ++b) {
-                Uint4x32 r0 = philox4x32_10(cw0_lo, cw0_hi, static_cast<uint32_t>(tid),
-                                            static_cast<uint32_t>(b), seed_lo, seed_hi);
-                Uint4x32 r1 = philox4x32_10(cw1_lo, cw1_hi, static_cast<uint32_t>(tid),
-                                            static_cast<uint32_t>(b), seed_lo, seed_hi);
-                float a0, a1, b0, b1;
-                box_muller_pair_64bit(r0.x, r0.y, r0.z, a0, a1);
-                box_muller_pair_64bit(r1.x, r1.y, r1.z, b0, b1);
-                smem_L[(b * 2 + 0) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a0, mu_llr + sigma_llr * b0);
-                smem_L[(b * 2 + 1) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a1, mu_llr + sigma_llr * b1);
-            }
-            #pragma unroll
-            for (int p = 16; p < 20; ++p) {
-                smem_L[p * 128 + tid] = h_zero;
+            if constexpr (VERIFY) {
+                const __half2* src = verify_llrs + static_cast<uint64_t>(blockIdx.x) * N_VNODES;
+                #pragma unroll
+                for (int k = 0; k < 20; ++k) {
+                    smem_L[k * 128 + tid] = src[k * 128 + tid];
+                }
+            } else {
+                const uint32_t cw0_lo = static_cast<uint32_t>(cw_id & 0xFFFFFFFFull);
+                const uint32_t cw0_hi = static_cast<uint32_t>(cw_id >> 32);
+                const uint32_t cw1_lo = static_cast<uint32_t>((cw_id + 1) & 0xFFFFFFFFull);
+                const uint32_t cw1_hi = static_cast<uint32_t>((cw_id + 1) >> 32);
+
+                #pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    Uint4x32 r0 = philox4x32_10(cw0_lo, cw0_hi, static_cast<uint32_t>(tid),
+                                                static_cast<uint32_t>(b), seed_lo, seed_hi);
+                    Uint4x32 r1 = philox4x32_10(cw1_lo, cw1_hi, static_cast<uint32_t>(tid),
+                                                static_cast<uint32_t>(b), seed_lo, seed_hi);
+                    float a0, a1, b0, b1;
+                    box_muller_pair_64bit(r0.x, r0.y, r0.z, a0, a1);
+                    box_muller_pair_64bit(r1.x, r1.y, r1.z, b0, b1);
+                    smem_L[(b * 2 + 0) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a0, mu_llr + sigma_llr * b0);
+                    smem_L[(b * 2 + 1) * 128 + tid] = __floats2half2_rn(mu_llr + sigma_llr * a1, mu_llr + sigma_llr * b1);
+                }
+                #pragma unroll
+                for (int p = 16; p < 20; ++p) {
+                    smem_L[p * 128 + tid] = h_zero;
+                }
             }
             __syncthreads();
 
@@ -1018,6 +1041,23 @@ ldpc_ar4ja_fp16x2_kernel(
                 if (tid == 0) be_cw1 = s_w1[0] + s_w1[1] + s_w1[2] + s_w1[3];
             }
 
+            if constexpr (VERIFY) {
+                __half2* dst = verify_llrs + static_cast<uint64_t>(blockIdx.x) * N_VNODES;
+                #pragma unroll
+                for (int k = 0; k < 20; ++k) {
+                    dst[k * 128 + tid] = smem_L[k * 128 + tid];
+                }
+                if (tid == 0) {
+                    verify_iters[cw_id]     = iters_cw0;
+                    verify_be[cw_id]        = be_cw0;
+                    verify_fe[cw_id]        = (!conv_cw0 || be_cw0 > 0) ? 1u : 0u;
+                    verify_iters[cw_id + 1] = iters_cw1;
+                    verify_be[cw_id + 1]    = be_cw1;
+                    verify_fe[cw_id + 1]    = (!conv_cw1 || be_cw1 > 0) ? 1u : 0u;
+                }
+                return;
+            }
+
             if (tid == 0) {
                 local_blocks += 1;
                 local_iters  += iters_cw0;
@@ -1030,6 +1070,8 @@ ldpc_ar4ja_fp16x2_kernel(
             }
             __syncthreads();
         }
+
+        if constexpr (VERIFY) return;
 
         if (tid == 0 && local_blocks > 0) {
             atomicAdd(&counters->blocks_done, static_cast<unsigned long long>(local_blocks));
@@ -1227,6 +1269,154 @@ static CpuResult decode_cpu_fp32(std::vector<float>& L, uint32_t max_iter, float
     return {iters_used, (!converged || be > 0) ? 1u : 0u, be};
 }
 
+// Host FP16 helpers matching Blackwell __half2 semantics bit-for-bit
+static inline uint16_t half_to_u16(__half h) {
+    uint16_t u;
+    std::memcpy(&u, &h, sizeof(u));
+    return u;
+}
+static inline __half u16_to_half(uint16_t u) {
+    __half h;
+    std::memcpy(static_cast<void*>(&h), &u, sizeof(h));
+    return h;
+}
+static inline __half h_abs(__half a) { return u16_to_half(half_to_u16(a) & 0x7FFFu); }
+static inline __half h_min(__half a, __half b) { return (__half2float(a) <= __half2float(b)) ? a : b; }
+static inline __half h_max(__half a, __half b) { return (__half2float(a) >= __half2float(b)) ? a : b; }
+static inline __half h_add(__half a, __half b) { return __float2half_rn(__half2float(a) + __half2float(b)); }
+static inline __half h_sub(__half a, __half b) { return __float2half_rn(__half2float(a) - __half2float(b)); }
+static inline __half h_mul(__half a, __half b) { return __float2half_rn(__half2float(a) * __half2float(b)); }
+static inline __half h_fma(__half a, __half b, __half c) {
+    return __float2half_rn(std::fma(__half2float(a), __half2float(b), __half2float(c)));
+}
+static inline __half h_copysign_xor(__half mag, uint16_t sign_bits) {
+    return u16_to_half((half_to_u16(mag) & 0x7FFFu) | (sign_bits & 0x8000u));
+}
+static inline __half amin_star_h1(__half a, __half b) {
+    const __half zero = __float2half_rn(0.0f);
+    const __half c1_i = __float2half_rn(0.69315f);
+    const __half c1_s = __float2half_rn(-0.4000f);
+    const __half c2_i = __float2half_rn(0.65715f);
+    const __half c2_s = __float2half_rn(-0.3280f);
+    __half min_v = h_min(a, b);
+    __half max_v = h_max(a, b);
+    __half diff  = h_sub(max_v, min_v);
+    __half line1 = h_fma(c1_s, diff, c1_i);
+    __half line2 = h_fma(c2_s, diff, c2_i);
+    __half corr  = h_max(h_max(line1, line2), zero);
+    return h_max(h_sub(min_v, corr), zero);
+}
+
+static void decode_cpu_fp16_pair(
+    std::vector<__half>& L0, std::vector<__half>& L1,
+    uint32_t max_iter, float damping,
+    CpuResult& res0, CpuResult& res1
+) {
+    __half R6_0[NUM_DEG6_LAYERS][Z_CIRC][6], R6_1[NUM_DEG6_LAYERS][Z_CIRC][6];
+    __half R3_0[NUM_DEG3_LAYERS][Z_CIRC][3], R3_1[NUM_DEG3_LAYERS][Z_CIRC][3];
+    std::memset(R6_0, 0, sizeof(R6_0)); std::memset(R6_1, 0, sizeof(R6_1));
+    std::memset(R3_0, 0, sizeof(R3_0)); std::memset(R3_1, 0, sizeof(R3_1));
+
+    const __half h_damp   = __float2half_rn(damping);
+    const __half h_pos512 = __float2half_rn(512.0f);
+    const __half h_neg512 = __float2half_rn(-512.0f);
+
+    uint32_t active_mask = 3u;
+    uint32_t iters0 = max_iter, iters1 = max_iter;
+    uint32_t be0 = 0u, be1 = 0u;
+    bool conv0 = false, conv1 = false;
+
+    auto step_lane = [&](std::vector<__half>& L,
+                         __half (&R6)[NUM_DEG6_LAYERS][Z_CIRC][6],
+                         __half (&R3)[NUM_DEG3_LAYERS][Z_CIRC][3],
+                         uint32_t iter) -> bool {
+        for (int l = 0; l < NUM_DEG6_LAYERS; ++l) {
+            for (int c = 0; c < Z_CIRC; ++c) {
+                int v[6];
+                __half q[6];
+                for (int d = 0; d < 6; ++d) {
+                    v[d] = DEG6_LAYERS[l][d].col_base + ((c + DEG6_LAYERS[l][d].shift) & 127);
+                    q[d] = (iter > 0) ? h_sub(L[v[d]], R6[l][c][d]) : L[v[d]];
+                }
+                uint16_t s_tot = (half_to_u16(q[0]) ^ half_to_u16(q[3]))
+                               ^ (half_to_u16(q[1]) ^ half_to_u16(q[4]))
+                               ^ (half_to_u16(q[2]) ^ half_to_u16(q[5]));
+                __half m03 = amin_star_h1(h_abs(q[0]), h_abs(q[3]));
+                __half m14 = amin_star_h1(h_abs(q[1]), h_abs(q[4]));
+                __half m25 = amin_star_h1(h_abs(q[2]), h_abs(q[5]));
+                __half m_oth0 = amin_star_h1(m14, m25);
+                __half r[6];
+                r[0] = h_copysign_xor(h_mul(amin_star_h1(m_oth0, h_abs(q[3])), h_damp), s_tot ^ half_to_u16(q[0]));
+                r[3] = h_copysign_xor(h_mul(amin_star_h1(m_oth0, h_abs(q[0])), h_damp), s_tot ^ half_to_u16(q[3]));
+                __half m_oth1 = amin_star_h1(m03, m25);
+                r[1] = h_copysign_xor(h_mul(amin_star_h1(m_oth1, h_abs(q[4])), h_damp), s_tot ^ half_to_u16(q[1]));
+                r[4] = h_copysign_xor(h_mul(amin_star_h1(m_oth1, h_abs(q[1])), h_damp), s_tot ^ half_to_u16(q[4]));
+                __half m_oth2 = amin_star_h1(m03, m14);
+                r[2] = h_copysign_xor(h_mul(amin_star_h1(m_oth2, h_abs(q[5])), h_damp), s_tot ^ half_to_u16(q[2]));
+                r[5] = h_copysign_xor(h_mul(amin_star_h1(m_oth2, h_abs(q[2])), h_damp), s_tot ^ half_to_u16(q[5]));
+                for (int d = 0; d < 6; ++d) {
+                    R6[l][c][d] = r[d];
+                    L[v[d]] = h_max(h_min(h_add(q[d], r[d]), h_pos512), h_neg512);
+                }
+            }
+        }
+        for (int l = 0; l < NUM_DEG3_LAYERS; ++l) {
+            for (int c = 0; c < Z_CIRC; ++c) {
+                int v[3];
+                __half q[3];
+                for (int d = 0; d < 3; ++d) {
+                    v[d] = DEG3_LAYERS[l][d].col_base + ((c + DEG3_LAYERS[l][d].shift) & 127);
+                    q[d] = (iter > 0) ? h_sub(L[v[d]], R3[l][c][d]) : L[v[d]];
+                }
+                uint16_t s_tot = half_to_u16(q[0]) ^ half_to_u16(q[1]) ^ half_to_u16(q[2]);
+                __half r[3];
+                r[0] = h_copysign_xor(h_mul(amin_star_h1(h_abs(q[1]), h_abs(q[2])), h_damp), s_tot ^ half_to_u16(q[0]));
+                r[1] = h_copysign_xor(h_mul(amin_star_h1(h_abs(q[0]), h_abs(q[2])), h_damp), s_tot ^ half_to_u16(q[1]));
+                r[2] = h_copysign_xor(h_mul(amin_star_h1(h_abs(q[0]), h_abs(q[1])), h_damp), s_tot ^ half_to_u16(q[2]));
+                for (int d = 0; d < 3; ++d) {
+                    R3[l][c][d] = r[d];
+                    L[v[d]] = h_max(h_min(h_add(q[d], r[d]), h_pos512), h_neg512);
+                }
+            }
+        }
+        for (int l = 0; l < NUM_DEG6_LAYERS; ++l) {
+            for (int c = 0; c < Z_CIRC; ++c) {
+                uint16_t p = 0;
+                for (int d = 0; d < 6; ++d)
+                    p ^= half_to_u16(L[DEG6_LAYERS[l][d].col_base + ((c + DEG6_LAYERS[l][d].shift) & 127)]);
+                if (p & 0x8000u) return false;
+            }
+        }
+        for (int l = 0; l < NUM_DEG3_LAYERS; ++l) {
+            for (int c = 0; c < Z_CIRC; ++c) {
+                uint16_t p = 0;
+                for (int d = 0; d < 3; ++d)
+                    p ^= half_to_u16(L[DEG3_LAYERS[l][d].col_base + ((c + DEG3_LAYERS[l][d].shift) & 127)]);
+                if (p & 0x8000u) return false;
+            }
+        }
+        return true;
+    };
+
+    for (uint32_t iter = 0; iter < max_iter; ++iter) {
+        bool ok0 = step_lane(L0, R6_0, R3_0, iter);
+        bool ok1 = step_lane(L1, R6_1, R3_1, iter);
+        if ((active_mask & 1u) && ok0) {
+            be0 = 0u; for (int v = 0; v < K_INFO; ++v) be0 += (half_to_u16(L0[v]) >> 15) & 1u;
+            iters0 = iter + 1; conv0 = true; active_mask &= ~1u;
+        }
+        if ((active_mask & 2u) && ok1) {
+            be1 = 0u; for (int v = 0; v < K_INFO; ++v) be1 += (half_to_u16(L1[v]) >> 15) & 1u;
+            iters1 = iter + 1; conv1 = true; active_mask &= ~2u;
+        }
+        if (active_mask == 0u) break;
+    }
+    if (active_mask & 1u) { be0 = 0u; for (int v = 0; v < K_INFO; ++v) be0 += (half_to_u16(L0[v]) >> 15) & 1u; }
+    if (active_mask & 2u) { be1 = 0u; for (int v = 0; v < K_INFO; ++v) be1 += (half_to_u16(L1[v]) >> 15) & 1u; }
+    res0 = {iters0, (!conv0 || be0 > 0) ? 1u : 0u, be0};
+    res1 = {iters1, (!conv1 || be1 > 0) ? 1u : 0u, be1};
+}
+
 // ============================================================================
 // VERIFICATION GATEKEEPER (--verify)
 // ============================================================================
@@ -1242,10 +1432,12 @@ static int run_verification(float damping, uint64_t seed) {
 
     uint16_t* d_bf16 = nullptr;
     float*    d_fp32 = nullptr;
+    __half2*  d_h2   = nullptr;
     uint32_t *d_iters = nullptr, *d_fe = nullptr, *d_be = nullptr;
     SimCounters* d_cnt = nullptr;
     CUDA_CHECK(cudaMalloc(&d_bf16, NUM_CW * N_VNODES * sizeof(uint16_t)));
     CUDA_CHECK(cudaMalloc(&d_fp32, NUM_CW * N_VNODES * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_h2,   (NUM_CW / 2) * N_VNODES * sizeof(__half2)));
     CUDA_CHECK(cudaMalloc(&d_iters, NUM_CW * sizeof(uint32_t)));
     CUDA_CHECK(cudaMalloc(&d_fe, NUM_CW * sizeof(uint32_t)));
     CUDA_CHECK(cudaMalloc(&d_be, NUM_CW * sizeof(uint32_t)));
@@ -1340,11 +1532,60 @@ static int run_verification(float damping, uint64_t seed) {
                       << " | meta mismatches=" << fp32_meta_mismatches
                       << " -> " << (fp32_ok ? "PASS" : "FAIL") << "\n";
             if (!fp32_ok) total_failures++;
+
+            // --- FP16x2 (2-CW Packed __half2) Bit-Exact Check ---
+            std::vector<__half2> init_h2((NUM_CW / 2) * N_VNODES);
+            for (int p = 0; p < NUM_CW / 2; ++p) {
+                for (int v = 0; v < N_VNODES; ++v) {
+                    init_h2[p * N_VNODES + v] = __floats2half2_rn(
+                        init_fp32[(2 * p) * N_VNODES + v],
+                        init_fp32[(2 * p + 1) * N_VNODES + v]
+                    );
+                }
+            }
+            CUDA_CHECK(cudaMemcpy(d_h2, init_h2.data(), init_h2.size() * sizeof(__half2), cudaMemcpyHostToDevice));
+            ldpc_ar4ja_fp16x2_kernel<true><<<NUM_CW / 2, 128>>>(mu, sigma, damping, max_it, NUM_CW, NUM_CW, seed,
+                                                                d_cnt, d_h2, d_iters, d_fe, d_be);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<__half2> gpu_h2((NUM_CW / 2) * N_VNODES);
+            CUDA_CHECK(cudaMemcpy(gpu_h2.data(), d_h2, gpu_h2.size() * sizeof(__half2), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_iters.data(), d_iters, NUM_CW * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_fe.data(), d_fe, NUM_CW * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_be.data(), d_be, NUM_CW * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+
+            uint64_t h2_mismatches = 0;
+            uint32_t h2_meta_mismatches = 0;
+            for (int p = 0; p < NUM_CW / 2; ++p) {
+                std::vector<__half> cpu_L0(N_VNODES), cpu_L1(N_VNODES);
+                for (int v = 0; v < N_VNODES; ++v) {
+                    cpu_L0[v] = __low2half(init_h2[p * N_VNODES + v]);
+                    cpu_L1[v] = __high2half(init_h2[p * N_VNODES + v]);
+                }
+                CpuResult r0{}, r1{};
+                decode_cpu_fp16_pair(cpu_L0, cpu_L1, max_it, damping, r0, r1);
+                if (r0.iters != g_iters[2 * p] || r0.fe != g_fe[2 * p] || r0.be != g_be[2 * p]) h2_meta_mismatches++;
+                if (r1.iters != g_iters[2 * p + 1] || r1.fe != g_fe[2 * p + 1] || r1.be != g_be[2 * p + 1]) h2_meta_mismatches++;
+                for (int v = 0; v < N_VNODES; ++v) {
+                    __half gh0 = __low2half(gpu_h2[p * N_VNODES + v]);
+                    __half gh1 = __high2half(gpu_h2[p * N_VNODES + v]);
+                    if (half_to_u16(cpu_L0[v]) != half_to_u16(gh0)) h2_mismatches++;
+                    if (half_to_u16(cpu_L1[v]) != half_to_u16(gh1)) h2_mismatches++;
+                }
+            }
+            std::cout << "  [FP16x2  ] Eb/N0=" << std::fixed << std::setprecision(1) << ebn0
+                      << " dB | max_iter=" << std::setw(3) << max_it
+                      << " | LLR mismatches=" << h2_mismatches
+                      << " | meta mismatches=" << h2_meta_mismatches
+                      << " -> " << ((h2_mismatches == 0 && h2_meta_mismatches == 0) ? "PASS (BIT-EXACT)" : "FAIL")
+                      << "\n";
+            if (h2_mismatches || h2_meta_mismatches) total_failures++;
         }
     }
 
     CUDA_CHECK(cudaFree(d_bf16));
     CUDA_CHECK(cudaFree(d_fp32));
+    CUDA_CHECK(cudaFree(d_h2));
     CUDA_CHECK(cudaFree(d_iters));
     CUDA_CHECK(cudaFree(d_fe));
     CUDA_CHECK(cudaFree(d_be));
@@ -1395,7 +1636,7 @@ static PointResult run_snr_point(
     } else if (mode == "fp32") {
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_fp32_kernel, 128, 0));
     } else {
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_fp16x2_kernel, 128, 0));
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_fp16x2_kernel<false>, 128, 0));
     }
     int grid_blocks = std::max(1, num_sms * std::max(1, blocks_per_sm));
 
@@ -1407,7 +1648,8 @@ static PointResult run_snr_point(
         ldpc_ar4ja_fp32_kernel<<<grid_blocks, 128>>>(mu, sigma, damping, max_iter, max_blocks, min_fe, seed,
                                                      d_cnt, nullptr, nullptr, nullptr, nullptr);
     } else {
-        ldpc_ar4ja_fp16x2_kernel<<<grid_blocks, 128>>>(mu, sigma, damping, max_iter, max_blocks, min_fe, seed, d_cnt);
+        ldpc_ar4ja_fp16x2_kernel<false><<<grid_blocks, 128>>>(mu, sigma, damping, max_iter, max_blocks, min_fe, seed,
+                                                              d_cnt, nullptr, nullptr, nullptr, nullptr);
     }
     CUDA_CHECK(cudaDeviceSynchronize());
     auto t1 = std::chrono::steady_clock::now();
@@ -1668,7 +1910,7 @@ int main(int argc, char** argv) {
     } else if (mode == "fp32") {
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_fp32_kernel, 128, 0));
     } else {
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_fp16x2_kernel, 128, 0));
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, ldpc_ar4ja_fp16x2_kernel<false>, 128, 0));
     }
     int cws_per_blk = (mode == "fp16x2") ? 2 : 1;
     std::cout << "[CFG] Mode=" << mode
