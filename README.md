@@ -208,6 +208,8 @@ The [`engines/cuda_gb10/`](engines/cuda_gb10/) engine is a **100% native NVIDIA 
 
 ### 4× DGX Spark Ring Flagship Sweep (`1.00–2.60 dB`, `196.83B` Codewords in `64.5 min`)
 
+![4× DGX Spark Ring Flagship Waterfall (196.83B Codewords) vs. JPL 2005 & QuietBox 2](docs/figures/dgx_spark_4x_ar4ja_rate12_waterfall_vs_jpl2005.png)
+
 Executed across 4× GB10 (`192 SMs`, `AMin* 2-Piece`, `fp16x2` SIMD, `200` max iterations, unclipped, `γ = 0.0000`, `Target FE = 50`, `Max Blocks = 100B`) using a **9-point SNR-scheduled belief damping profile** (`1.00:0.9800, 1.80:0.9600, 2.00–2.30:0.9500, 2.40:0.9100, 2.50:0.9000, 2.60:0.8500` — higher $\beta$ in the waterfall, lower $\beta$ in the error floor):
 
 | $E_b/N_0$ (dB) | $\beta$ | Blocks Simulated | FE | **4× Spark FER** | **4× Spark BER** | QB2 FER ($\beta=0.9375$) | Mean Iter | **4× Ring Gsps** | Wall Time |
