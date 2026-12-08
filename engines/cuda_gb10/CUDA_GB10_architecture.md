@@ -318,12 +318,12 @@ Only the Jacobi correction term $g_{\mathrm{algo}}(\Delta)$ ($\Delta = |a - b|$)
 | :--- | :--- | :--- |
 | **Compute Nodes (`spark-0..3`)** | Any subset (default: **All 4**) | Selects which DGX Spark GB10 units participate in Waterfall fan-out or parallel Auto-Sweep. |
 | **Start / Stop / Step (dB)** | `-1.0` to `4.0 dB` (step `0.05–1.0`) | Defines the $E_b/N_0$ sweep grid (up to 41 points per sweep). |
-| **Belief Damping ($\beta$)** | `0.50` – `1.05` (default `0.9375`) | Final multiplicative check-node scale (`r ← β·r`). Mild damping (`0.90–0.95`) stabilizes row-layered AMin\* against short-cycle overconfidence. |
+| **Belief Damping ($\beta$)** | `0.50` – `1.05` (default **`0.9000`**) | Final multiplicative check-node scale (`r ← β·r`). Mild damping (`0.90–0.95`) stabilizes row-layered AMin\* against short-cycle overconfidence (QuietBox 2 reference uses `0.9375`). |
 | **Check-Node Offset ($\gamma$)** | `0.00` – `0.50` (default `0.00`) | Final subtractive magnitude offset (`|r| ← max(|r| − γ, 0)`). Primarily used for Offset Min-Sum. |
 | **Channel LLR Clamp ($L_{\max}$)** | `0` (Off) – `20` (default `Off`) | Clamps initial channel LLRs to $[-L_{\max}, +L_{\max}]$ before decoding to study ADC saturation/quantization effects. |
 | **Max Iterations** | `5` – `200` (default `200`) | Iteration ceiling per codeword. Early syndrome exit stops converged frames immediately (typically 5–10 iters at 1.8–2.6 dB). |
 | **Target FE** | `1` – `1,000` (default `25`) | Early-stop frame error target per $E_b/N_0$ point. |
-| **Max Blocks** | `1,000` – `1,000,000,000,000` (**1T**, default **`10e9`**) | Codeword ceiling per $E_b/N_0$ point (64-bit `uint64_t` counters throughout). |
+| **Max Blocks** | `1,000` – `1e12` (**1T**, default **`100e9`**) | Codeword ceiling per $E_b/N_0$ point (accepts scientific notation like `100e9`, `2.5e8` or plain/comma-separated integers; 64-bit `uint64_t` counters throughout). |
 | **Sec / Point** | `1` – `86,400 s` (default **`3600 s`**) | Wall-clock time cap per $E_b/N_0$ point. Each point advances as soon as **any** of Target FE, Max Blocks, or Sec / Point is reached first. |
 | **Pin Run to Overlay / Export CSV** | Action buttons | Pin freezes the current FER/BER curve onto the chart for multi-run overlays; Export CSV downloads the full results table. |
 
@@ -339,6 +339,7 @@ Only the Jacobi correction term $g_{\mathrm{algo}}(\Delta)$ ($\Delta = |a - b|$)
 - **Coordinated 4× Waterfall Fan-Out:** All selected Sparks run the active $E_b/N_0$ point concurrently; `server.py` sums completed atomic slices live and stops all nodes together when combined `Target FE`, `Max Blocks`, or `Sec / Point` is met (guaranteed zero orphaned remote processes via per-seed `pkill`).
 - **Parallel Auto-Sweep Optimizer:** Evaluates 5 strategies (`Sweep Damping β`, `Compare All Algorithms`, `Sweep Offset γ`, `Sweep Channel Clamp Lmax`, `2D Grid β×γ`) with up to 4 candidates running simultaneously (1 per Spark) under a shared CRN seed, ranking winners by lowest FER → lowest Mean Iterations → highest throughput.
 - **Live 95% Poisson Error Bars & Auto-Scaling Log Y-Axis:** Computes exact Garwood 95% Poisson confidence intervals ($k = 1\dots 30$ exact lookup + Wilson-Hilferty $\chi^2$ for $k > 30$) on Live Spark, Pinned, QuietBox 2 reference, and Auto-Sweep FER curves. The log Y-axis auto-scales dynamically below `1e-10` as deeper error floors are reached.
+- **Selectable Background Reference (`Ref: QB2 (40B) | JPL 2005 | None`):** The chart toolbar lets any viewer toggle between the flagship **QuietBox 2 Circulant DMA 4CW** curve (`Section 9.6`), the historical **2005 JPL Original AR4JA** Flood-decoder curve (`Section 9.7`), or **None** (live/pinned curves only), each with exact 95% Garwood Poisson error bars.
 - **QuietBox 2 Reference Curve Specification:** The overlaid QuietBox 2 reference curve is the flagship **Circulant DMA 4CW** dataset (`440 Blackhole Tensix cores`, exact same **12-layer circulant schedule** as DGX Spark, **`AMin* 2-Piece`**, **`BF16-RNE`**, **`β = 0.9375`**, **`γ = 0.00`**, unclipped channel LLRs, **`Max Iterations = 200`**), including the **40-Billion-block certification aggregate at `2.50 dB`** (`61 FE / 40.00B` = `1.525e-9`, 95% CI `[1.17e-9, 1.96e-9]`) and `10B` blocks at `2.60 dB` (`8 FE / 10.00B` = `8.00e-10`).
 - **vLLM Ring Coexistence:** `ldpc_gb10` uses only `~174 MiB` GPU memory per Spark and `0 MB` DRAM decode traffic, safely coexisting with resident `DeepSeek` vLLM weights (`~89 GiB` / `128 GB`). The header polls `vllm_node` `/metrics` and displays an amber **`⚠ LLM Ring Active`** warning whenever active inference is time-slicing GB10 SMs.
 
@@ -383,5 +384,48 @@ The webapp's `QB2_REFERENCE` overlay (`1.00–2.60 dB`) uses the flagship **Quie
 | **2.60** | **10,000,001,440** | **8** | **959** | **`8.000e-10`** | **`9.365e-11`** | `5.115` | `5,152.49` |
 
 *\*At `2.50 dB`, the table shows the 40-Billion-block 4-run certification aggregate (`18 + 12 + 15 + 16 = 61 FE`, 95% CI `[1.17e-9, 1.96e-9]`); the initial single 10B sweep point was `18 FE / 10,000,001,440` blocks (`FER = 1.800e-9`, `BER = 2.505e-10`, `4,912.63 Msps`).*
+
+### 9.7 Original 2005 JPL AR4JA Rate-1/2 Reference Dataset (`0.01–2.39 dB`)
+
+The webapp's **`Ref: JPL 2005`** overlay (`JPL_2005_REFERENCE`, `1.01–2.39 dB`) comes directly from Dr. Christopher R. Jones' original **2005 JPL AR4JA Rate-1/2 (`K = 1024`, `N = 2560`)** simulation archive (`AR4JA_r45_4c_128c_r12.txt`, created `2005.11.18 at 00:10:33 PST`):
+
+- **Decoder Configuration:** **Flooding (parallel) schedule**, **`200` max iterations**, Rate-1/2 punctured AR4JA protograph code (`N_tx = 2048`, `N = 2560`).
+- **SNR & Error-Rate Conventions:** Original channel SNR was recorded in $E_s/N_0$ (dB) and converted via $E_b/N_0 = E_s/N_0 + 10\log_{10}(2) \approx E_s/N_0 + 3.0103\text{ dB}$. Raw symbol errors span the full codeword ($N = 2560$), so $\mathrm{SER} = \mathrm{Raw\ Symbol\ Errors} / (\mathrm{Blocks} \times 2560)$.
+- **Deep Error-Floor Points (95% Garwood Poisson CI):**
+  - **`2.21 dB`:** **`3.000e-8`** (`3 FE / 100.0M`, 95% CI `[6.19e-9, 8.77e-8]`)
+  - **`2.26 dB`:** **`1.019e-8`** (`3 FE / 294.5M`, 95% CI `[2.10e-9, 2.98e-8]`)
+  - **`2.32 dB`:** **`3.191e-9`** (`3 FE / 940.2M`, 95% CI `[6.58e-10, 9.33e-9]`)
+  - **`2.39 dB`:** **`9.524e-10`** (`2 FE / 2.100B`, 95% CI `[1.15e-10, 3.44e-9]`)
+
+#### Complete Original 2005 JPL AR4JA Rate-1/2 Reference Table (`0.01–2.39 dB`)
+
+| $E_b/N_0$ (dB) | $E_s/N_0$ (dB) | Blocks Simulated | FE | Raw Symbol Errors | FER | SER ($N=2560$) | Mean Iter |
+| :---: | :---: | ---: | ---: | ---: | :---: | :---: | :---: |
+| **0.01** | `-3.0018` | 50 | 50 | 23,120 | `1.0000e+0` | `1.806e-1` | `200.50` |
+| **0.11** | `-2.9014` | 50 | 50 | 22,469 | `1.0000e+0` | `1.755e-1` | `200.50` |
+| **0.21** | `-2.7992` | 50 | 50 | 21,619 | `1.0000e+0` | `1.689e-1` | `200.50` |
+| **0.31** | `-2.6994` | 50 | 50 | 20,749 | `1.0000e+0` | `1.621e-1` | `200.50` |
+| **0.41** | `-2.6018` | 51 | 50 | 20,386 | `9.8039e-1` | `1.561e-1` | `204.41` |
+| **0.51** | `-2.4988` | 53 | 50 | 19,712 | `9.4340e-1` | `1.453e-1` | `204.26` |
+| **0.61** | `-2.3982` | 58 | 50 | 18,225 | `8.6207e-1` | `1.227e-1` | `200.50` |
+| **0.71** | `-2.2998` | 68 | 50 | 17,615 | `7.3529e-1` | `1.012e-1` | `194.91` |
+| **0.81** | `-2.2001` | 77 | 50 | 17,089 | `6.4935e-1` | `8.669e-2` | `184.92` |
+| **0.91** | `-2.0993` | 138 | 50 | 16,951 | `3.6232e-1` | `4.798e-2` | `145.36` |
+| **1.01** | `-2.0007` | 190 | 50 | 16,088 | `2.6316e-1` | `3.308e-2` | `125.78` |
+| **1.11** | `-1.9010` | 389 | 50 | 16,323 | `1.2853e-1` | `1.639e-2` | `86.61` |
+| **1.21** | `-1.8003` | 1,127 | 50 | 16,826 | `4.4366e-2` | `5.832e-3` | `53.62` |
+| **1.31** | `-1.6988` | 3,238 | 50 | 16,562 | `1.5442e-2` | `1.998e-3` | `37.86` |
+| **1.41** | `-1.5996` | 8,678 | 50 | 17,655 | `5.7617e-3` | `7.947e-4` | `29.69` |
+| **1.51** | `-1.4996` | 40,436 | 50 | 17,325 | `1.2365e-3` | `1.674e-4` | `24.39` |
+| **1.61** | `-1.3990` | 108,496 | 50 | 17,270 | `4.6085e-4` | `6.218e-5` | `21.68` |
+| **1.71** | `-1.3006` | 488,342 | 50 | 18,066 | `1.0239e-4` | `1.445e-5` | `19.57` |
+| **1.81** | `-1.1988` | 2,000,547 | 50 | 18,621 | `2.4993e-5` | `3.636e-6` | `17.87` |
+| **2.01** | `-0.9994` | 20,130,801 | 20 | 7,247 | `9.9350e-7` | `1.406e-7` | `15.56` |
+| **2.21** | `-0.8012` | **100,000,000** | **3** | 1,210 | **`3.000e-8`** | **`4.727e-9`** | `13.86` |
+| **2.26** | `-0.7500` | **294,512,578** | **3** | 1,304 | **`1.019e-8`** | **`1.730e-9`** | `—` |
+| **2.32** | `-0.6875` | **940,161,486** | **3** | 1,394 | **`3.191e-9`** | **`5.792e-10`** | `—` |
+| **2.39** | `-0.6250` | **2,100,000,000** | **2** | 937 | **`9.524e-10`** | **`1.743e-10`** | `—` |
+
+*\*Mean iteration counts were not logged (`0`) on the final three multi-hundred-million-block high-SNR runs (`2.26–2.39 dB`). The webapp's `Ref: JPL 2005` toggle plots the `1.01–2.39 dB` waterfall and error-floor region to align cleanly with the QuietBox 2 reference (`1.00–2.60 dB`).*
 
 
