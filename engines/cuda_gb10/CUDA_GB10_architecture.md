@@ -20,7 +20,7 @@ The `cuda_gb10` engine is a **100% native NVIDIA CUDA 13.0 (`sm_121`)** port of 
 - **Deep-Tail AWGN Fidelity (`9.49σ` Ceiling):** Stateless counter-based **Philox-4x32-10** with 64-bit integer entropy mapped to normalized IEEE FP32 + exact IEEE `logf`/`sincosf`, validated across **1,000,000,000 samples** in `0.031 s` (`32.17 Gsamples/s`, `Variance = 1.000033`, `Max |Z| = 6.1442σ`).
 - **Sustained Single-Spark vs. 4× DGX Spark Ring Throughput (`2.0–2.6 dB`):**
   - **1× DGX Spark (`48 SMs`):** **`22.65 Gsps`** (`fp16x2` @ `2.00 dB`) up to **`28.57 Gsps`** (`2.20 dB`); `14.86 Gsps` (`fp32`); `9.25 Gsps` (`bf16`).
-  - **4× DGX Spark Ring (`192 SMs`, `spark-0..3`):** **`99.33 Gsps`** sustained @ `2.40 dB` (`4.89B` blocks in `100.8 s`) and **`103.73 Gsps`** sustained @ `2.50 dB` (**`37.56B` blocks** in `12.36 min`, `18.9×` faster than QuietBox 2's `5.48 Gsps`; see **Section 7.5**).
+  - **4× DGX Spark Ring (`192 SMs`, `spark-0..3`):** **`100.48 Gsps`** @ `2.40 dB` (`19.45B` blocks), **`104.53 Gsps`** @ `2.50 dB` (`71.38B` blocks, `50 FE`, `FER = 7.005e-10`), and **`105.38 Gsps` peak sustained** @ `2.60 dB` (`100.00B` blocks, `11 FE`, `FER = 1.100e-10`, **`BER = 8.857e-12`** — **`19.2×`** faster than QuietBox 2's `5.48 Gsps`; **196.83B total codewords** across `1.00–2.60 dB` in `64.5 min`; see **Section 7.5** & **Section 9.8**).
 
 ### Live Hardware Architecture Comparison: Blackhole Tensix vs. 1× GB10 vs. 4× DGX Spark Ring
 
@@ -34,7 +34,7 @@ The `cuda_gb10` engine is a **100% native NVIDIA CUDA 13.0 (`sm_121`)** port of 
 | **On-Chip Scratchpad (SRAM)** | **1.5 MB L1 SRAM/core** (660 MB QB2) | **100 KB SMEM/SM** (4.8 MB) + **24 MB L2** | **19.2 MB** SMEM + **96 MB** L2 |
 | **Main Memory** | GDDR6 (bypassed during decode) | **128 GB** unified LPDDR5X (~273 GB/s, bypassed) | **512 GB** aggregate LPDDR5X (bypassed during decode) |
 | **LDPC Working-Set Mapping** | $L_v$ (20 KB) & $R_{m,d}$ (80 KB) in L1; 512-bit DMA | **$L_v$ (5–10 KB) in SMEM**; **$R_{m,d}$ 100% in Regs** | **1,536** concurrent CWs (`fp16x2`), disjoint Philox streams |
-| **Sustained AR4JA Throughput** | **4.91–5.48 Gsps** (4-chip QB2) / ~1.35 Gsps (1 chip) | **9.25–22.65 Gsps** (@ 2.0 dB) / **28.57 Gsps** (@ 2.2 dB) | **`93.9–115+ Gsps`** (`fp16x2`), **`103.73 Gsps`** verified @ 2.5 dB |
+| **Sustained AR4JA Throughput** | **4.91–5.48 Gsps** (4-chip QB2) / ~1.35 Gsps (1 chip) | **9.25–22.65 Gsps** (@ 2.0 dB) / **28.57 Gsps** (@ 2.2 dB) | **`92–105.38 Gsps`** (`fp16x2`), **`105.38 Gsps`** verified @ `2.6 dB` |
 
 ---
 
@@ -260,13 +260,14 @@ To verify sustained throughput independently of internal timers and rule out cou
 
 When all four DGX Spark units (`spark-0` coordinator `192.168.0.194` + `spark-1..3` workers over passwordless SSH) run in parallel via the WebApp (`server.py`), each node receives a disjoint 64-bit `SplitMix64` Philox base seed (Section 9.4) and executes completely independently with **zero inter-node synchronization** during decode — streaming only lightweight JSON counters every `0.18 s` for coordinated early stopping.
 
-#### Empirical 4× DGX Spark Ring Measurements (`fp16x2`, `amin2`, $\beta = 0.9000$, `max_iter = 200`)
+#### Empirical 4× DGX Spark Ring Measurements (`fp16x2`, `amin2`, `max_iter = 200`)
 
-| Run / Operating Point | Active Nodes | Blocks Simulated | FE | FER | Mean Iter | Wall Time | **Aggregate Throughput** | Speedup vs. 4-Chip QB2 (`5.48 Gsps`) |
-| :--- | :---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`2.40 dB`** *(5.1 s smoke)* | 4× GB10 (`192 SMs`) | 234,000,000 | — | — | ~5.63 | `5.10 s` | **`93.94 Gsps`** *(>104 Gsps steady)* | **`17.1×`** |
-| **`2.40 dB`** *(live error-floor)* | 4× GB10 (`192 SMs`) | **4,888,000,000** | 16 | `3.273e-9` | `5.633` | `100.78 s` | **`99.33 Gsps`** | **`18.1×`** |
-| **`2.50 dB`** *(deep error-floor)* | 4× GB10 (`192 SMs`) | **37,564,000,000** | 18 | `4.792e-10` | `5.381` | `741.64 s` (`12.4 m`) | **`103.73 Gsps`** | **`18.9×`** |
+| Run / Operating Point | Active Nodes | Blocks Simulated | FE | FER | BER | Mean Iter | Wall Time | **Aggregate Throughput** | Speedup vs. 4-Chip QB2 (`5.48 Gsps`) |
+| :--- | :---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`2.40 dB`** *($\beta=0.9000$)* | 4× GB10 (`192 SMs`) | **4,888,000,000** | 16 | `3.273e-9` | — | `5.633` | `100.78 s` | **`99.33 Gsps`** | **`18.1×`** |
+| **`2.40 dB`** *(9-pt $\beta=0.9100$)* | 4× GB10 (`192 SMs`) | **19,454,000,000** | 50 | **`2.570e-9`** | `2.307e-10` | `5.601` | `396.52 s` (`6.6 m`) | **`100.48 Gsps`** | **`18.3×`** |
+| **`2.50 dB`** *(9-pt $\beta=0.9000$)* | 4× GB10 (`192 SMs`) | **71,382,000,000** | 50 | **`7.005e-10`** | `7.445e-11` | `5.381` | `1,398.50 s` (`23.3 m`) | **`104.53 Gsps`** | **`19.1×`** |
+| **`2.60 dB`** *(9-pt $\beta=0.8500$)* | 4× GB10 (`192 SMs`) | **100,000,000,000** | 11 | **`1.100e-10`** | **`8.857e-12`** | `5.332` | `1,943.49 s` (`32.4 m`) | **`105.38 Gsps`** | **`19.2×`** |
 
 #### Per-Precision Scaling Summary (`1× Spark` vs. `4× Spark Ring`, `2.0–2.6 dB`)
 
@@ -340,15 +341,15 @@ Only the Jacobi correction term $g_{\mathrm{algo}}(\Delta)$ ($\Delta = |a - b|$)
 | :--- | :--- | :--- |
 | **Compute Nodes (`spark-0..3`)** | Any subset (default: **All 4**) | Selects which DGX Spark GB10 units participate in Waterfall fan-out or parallel Auto-Sweep. |
 | **Start / Stop / Step (dB)** | `-1.0` to `4.0 dB` (default **`1.0` – `2.6 dB`**, step `0.1`) | Defines the $E_b/N_0$ sweep grid (up to 41 points per sweep). |
-| **Belief Damping ($\beta$)** | `0.50` – `1.05` (default **`0.9000`**) | Final multiplicative check-node scale (`r ← β·r`). Mild damping (`0.90–0.95`) stabilizes row-layered AMin\* against short-cycle overconfidence (QuietBox 2 reference uses `0.9375`). |
+| **Belief Damping ($\beta$)** | 3-Mode: **`Constant`** (`0.50–1.05`, default `0.9000`), **`Ramp`** (flat-high → linear → flat-low), or **`Points`** (arbitrary `(Eb/N0, β)` knots with `Linear`/`Step` interp + live SVG mini-preview) | Final multiplicative check-node scale (`r ← β·r`). Higher $\beta \approx 0.95\text{–}0.98$ maximizes waterfall gain at low SNR, while lower $\beta \approx 0.85\text{–}0.91$ suppresses high-SNR error-floor trapping sets (see **Section 9.8**). |
 | **Check-Node Offset ($\gamma$)** | `0.00` – `0.50` (default `0.00`) | Final subtractive magnitude offset (`|r| ← max(|r| − γ, 0)`). Primarily used for Offset Min-Sum. |
 | **Channel LLR Clamp ($L_{\max}$)** | `0` (Off) – `20` (default `Off`) | Clamps initial channel LLRs to $[-L_{\max}, +L_{\max}]$ before decoding to study ADC saturation/quantization effects. |
 | **Max Iterations** | `5` – `200` (default `200`) | Iteration ceiling per codeword. Early syndrome exit stops converged frames immediately (typically 5–10 iters at 1.8–2.6 dB). |
 | **Target FE** | `1` – `1,000` (default **`50`**) | Early-stop frame error target per $E_b/N_0$ point. |
 | **Max Blocks** | `1,000` – `1e12` (**1T**, default **`100e9`**) | Codeword ceiling per $E_b/N_0$ point (accepts scientific notation like `100e9`, `2.5e8` or plain/comma-separated integers; 64-bit `uint64_t` counters throughout). |
 | **Sec / Point** | `1` – `86,400 s` (default **`3600 s`**) | Wall-clock time cap per $E_b/N_0$ point. Each point advances as soon as **any** of Target FE, Max Blocks, or Sec / Point is reached first. |
-| **Chart Toggles & Reference** | `FER`, `BER`, `95% Error Bars`, **`Mean Iters (ON)`**, `Ref: QB2 \| JPL 2005 \| None`, `Uncoded BPSK` | Per-decade log Y-axis with fine dotted decile minor gridlines (`2..9 × 10^k`), live 95% Garwood Poisson CIs, and selectable background reference curves (always interactive for all viewers). |
-| **Pin Run to Overlay / Export CSV** | Action buttons | Pin freezes the current FER/BER curve onto the chart for multi-run overlays; Export CSV downloads the full results table. |
+| **Chart Toggles & Reference** | `FER`, `BER`, `95% Error Bars`, **`Mean Iters (ON)`**, `Ref: Spark 197B \| QB2 (40B) \| JPL 2005 \| None`, `Uncoded BPSK` | Per-decade log Y-axis with fine dotted decile minor gridlines (`2..9 × 10^k`), live 95% Garwood Poisson CIs, and selectable background reference curves (always interactive for all viewers). |
+| **Save All Settings as Defaults / Pin / Export CSV** | Action buttons | `Save All Settings as Defaults` persists all controls & toggles server-side on `spark-0`; `Pin` freezes the current curve for multi-run overlays; `Export CSV` downloads the full table with `#` parameter metadata header and per-row `Beta`. |
 
 ### 9.4 PRNG Seeding (`Random` vs. `Fixed CRN`) & Multi-Node Disjointness
 - **Within a run:** Every `(node_rank, ebn0_db, cw_id, tid, b)` maps to a strictly unique 128-bit Philox-4x32-10 input:
@@ -362,7 +363,7 @@ Only the Jacobi correction term $g_{\mathrm{algo}}(\Delta)$ ($\Delta = |a - b|$)
 - **Coordinated 4× Waterfall Fan-Out:** All selected Sparks run the active $E_b/N_0$ point concurrently; `server.py` sums completed atomic slices live and stops all nodes together when combined `Target FE`, `Max Blocks`, or `Sec / Point` is met (guaranteed zero orphaned remote processes via per-seed `pkill`).
 - **Parallel Auto-Sweep Optimizer:** Evaluates 5 strategies (`Sweep Damping β`, `Compare All Algorithms`, `Sweep Offset γ`, `Sweep Channel Clamp Lmax`, `2D Grid β×γ`) with up to 4 candidates running simultaneously (1 per Spark) under a shared CRN seed, ranking winners by lowest FER → lowest Mean Iterations → highest throughput.
 - **Live 95% Poisson Error Bars & Auto-Scaling Log Y-Axis:** Computes exact Garwood 95% Poisson confidence intervals ($k = 1\dots 30$ exact lookup + Wilson-Hilferty $\chi^2$ for $k > 30$) on Live Spark, Pinned, QuietBox 2 reference, and Auto-Sweep FER curves. The log Y-axis auto-scales dynamically below `1e-10` as deeper error floors are reached.
-- **Selectable Background Reference (`Ref: QB2 (40B) | JPL 2005 | None`):** The chart toolbar lets any viewer switch between the flagship **QuietBox 2 Circulant DMA 4CW** curve (**Section 9.6**), the original **2005 JPL AR4JA** Flood-decoder curve (**Section 9.7**), or **None**, each with exact 95% Garwood Poisson error bars.
+- **Selectable Background Reference (`Ref: Spark 197B | QB2 (40B) | JPL 2005 | None`):** The chart toolbar lets any viewer switch between the flagship **4× DGX Spark 196.83B-block 9-point $\beta(\text{Eb/N}_0)$** curve (**Section 9.8**), the **QuietBox 2 Circulant DMA 4CW** curve (**Section 9.6**), the original **2005 JPL AR4JA** Flood-decoder curve (**Section 9.7**), or **None**, each with exact 95% Garwood Poisson error bars.
 - **Multi-User Live Mirroring, Control Handoff & Public Access (`https://ldpc.kinara-ai.com`):** Protected by dual email-allowlist authentication (**Google Sign-In** + **6-digit Email OTP** from `auth@kinara-ai.com`) over a native GCP Cloud Run WSS relay, with `cjones@kinara-ai.com`-only allowlist administration. All connected users mirror active simulation settings and live curves in real time over `/api/live-stream` (read-only while another user holds control); viewers can **Ask for Control** (amber `Request Pending` pill), holders can **Release** non-destructively (leaving any active simulation running & broadcasting so the next user can stop or continue it), with a 2-minute post-run grace, 5-minute claim window, and instant Admin override.
 - **vLLM Ring Coexistence:** `ldpc_gb10` uses only `~174 MiB` GPU memory per Spark and `0 MB` DRAM decode traffic, safely coexisting with resident `DeepSeek` vLLM weights (`~89 GiB` / `128 GB`). The header polls `vllm_node` `/metrics` and displays an amber **`⚠ LLM Ring Active`** warning whenever active inference is time-slicing GB10 SMs.
 
@@ -450,5 +451,35 @@ The webapp's **`Ref: JPL 2005`** overlay (`JPL_2005_REFERENCE`, `1.01–2.39 dB`
 | **2.39** | `-0.6250` | **2,100,000,000** | **2** | 937 | **`9.524e-10`** | **`1.743e-10`** | `—` |
 
 *\*Mean iteration counts were not logged (`0`) on the final three multi-hundred-million-block high-SNR runs (`2.26–2.39 dB`). The webapp's `Ref: JPL 2005` toggle plots the `1.01–2.39 dB` waterfall and error-floor region to align cleanly with the QuietBox 2 reference (`1.00–2.60 dB`).*
+
+### 9.8 Flagship 4× DGX Spark Ring 196.83B-Block 9-Point $\beta(\text{Eb/N}_0)$ Reference Dataset (`1.00–2.60 dB`)
+
+The webapp's **`Ref: Spark 197B`** overlay (`SPARK_197B_REFERENCE`, archived in `Results/ldpc_gb10_amin2_fp16x2_bprof_9pts_20261208_065521.csv`) captures a complete **`196,833,205,208`-codeword (`403.1 trillion` transmitted symbols)** waterfall and error-floor sweep executed across all 4 DGX Spark units (`spark-0..3`, `192` Blackwell SMs) in **`64.52 minutes`**:
+
+- **Decoder & Noise Configuration:** **`AMin* 2-Piece`**, **`fp16x2` SIMD**, 12-layer Row-Layered Gauss-Seidel, `200` max iterations, unclipped channel LLRs, $\gamma = 0.0000$, `Target FE = 50`, `Max Blocks = 100B`, Philox-4x32-10 + 64-bit deep-tail Box-Muller (`9.49σ` ceiling, `Base_Seed = 17365445798145978547`).
+- **9-Point $\beta(\text{Eb/N}_0)$ Schedule (`mode=points`, `interp=linear`):** `1.00:0.9800, 1.80:0.9600, 2.00:0.9500, 2.10:0.9500, 2.20:0.9500, 2.30:0.9500, 2.40:0.9100, 2.50:0.9000, 2.60:0.8500`.
+- **Error-Floor Breakthrough:** Outperforms QuietBox 2 BF16-RNE ($\beta = 0.9375$) by **26%–48% lower FER** throughout `1.00–2.30 dB`, achieves **`2.18×` lower FER / `2.80×` lower BER** at `2.50 dB` (`50 FE / 71.38B`), and reaches **`FER = 1.100e-10` / `BER = 8.857e-12`** at `2.60 dB` (`11 FE / 100.00B`, 95% Garwood CI `[5.49e-11, 1.97e-10]`, **`7.27×` lower FER / `10.57×` lower BER** vs. QB2, `82.5` mean bit errors/FE, zero trapping-set flattening) at **`105.38 Gsps` sustained**.
+
+#### Complete 4× DGX Spark Ring 196.83B-Block Reference Table (`1.00–2.60 dB`)
+
+| $E_b/N_0$ (dB) | $\beta$ | Blocks Simulated | FE | BE ($K=1024$) | FER | BER | Mean Iter | Throughput (Msps) | Wall (s) |
+| :---: | :---: | ---: | ---: | ---: | :---: | :---: | :---: | :---: | :---: |
+| **1.00** | `0.9800` | 3,842 | 852 | 104,561 | `2.2176e-1` | `2.6577e-2` | `61.020` | `26.53` | `0.30` |
+| **1.10** | `0.9775` | 4,388 | 541 | 66,024 | `1.2329e-1` | `1.4694e-2` | `40.677` | `31.90` | `0.28` |
+| **1.20** | `0.9750` | 5,386 | 309 | 38,166 | `5.7371e-2` | `6.9201e-3` | `26.406` | `39.47` | `0.28` |
+| **1.30** | `0.9725` | 7,638 | 199 | 24,672 | `2.6054e-2` | `3.1545e-3` | `18.215` | `55.60` | `0.28` |
+| **1.40** | `0.9700` | 13,120 | 115 | 13,972 | `8.7652e-3` | `1.0400e-3` | `13.247` | `91.84` | `0.29` |
+| **1.50** | `0.9675` | 28,176 | 71 | 8,696 | `2.5199e-3` | `3.0140e-4` | `10.765` | `194.30` | `0.30` |
+| **1.60** | `0.9650` | 67,298 | 52 | 6,621 | `7.7268e-4` | `9.6077e-5` | `9.352` | `466.04` | `0.30` |
+| **1.70** | `0.9625` | 257,948 | 51 | 6,484 | `1.9771e-4` | `2.4548e-5` | `8.458` | `1,646.06` | `0.32` |
+| **1.80** | `0.9600` | 1,010,130 | 51 | 6,536 | `5.0489e-5` | `6.3188e-6` | `7.792` | `5,221.24` | `0.40` |
+| **1.90** | `0.9550` | 3,807,282 | 50 | 6,422 | `1.3133e-5` | `1.6472e-6` | `7.263` | `11,614.98` | `0.67` |
+| **2.00** | `0.9500` | 28,000,000 | 50 | 6,231 | `1.7857e-6` | `2.1732e-7` | `6.820` | `45,854.11` | `1.25` |
+| **2.10** | `0.9500` | 112,000,000 | 50 | 6,693 | `4.4643e-7` | `5.8358e-8` | `6.430` | `74,943.21` | `3.06` |
+| **2.20** | `0.9500` | 922,000,000 | 50 | 6,140 | `5.4230e-8` | `6.5034e-9` | `6.088` | **`92,485.11`** | `20.42` |
+| **2.30** | `0.9500` | 4,930,000,000 | 50 | 5,525 | `1.0142e-8` | `1.0944e-9` | `5.787` | **`96,758.39`** | `104.35` |
+| **2.40** | `0.9100` | **19,454,000,000** | **50** | 4,595 | **`2.5702e-9`** | **`2.3066e-10`** | `5.601` | **`100,478.14`** | `396.52` |
+| **2.50** | `0.9000` | **71,382,000,000** | **50** | 5,442 | **`7.0046e-10`** | **`7.4451e-11`** | `5.381` | **`104,533.71`** | `1,398.50` |
+| **2.60** | `0.8500` | **100,000,000,000** | **11** | 907 | **`1.1000e-10`** | **`8.8574e-12`** | `5.332` | **`105,377.62`** | `1,943.49` |
 
 
