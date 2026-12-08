@@ -99,3 +99,8 @@ dump/
 .gemini/
 .agents/
 *.code-workspace
+
+# Local DGX Spark WebApp, Tunnel & Compiled Binary (not published)
+engines/cuda_gb10/tunnel/
+engines/cuda_gb10/webapp/
+engines/cuda_gb10/ldpc_gb10
