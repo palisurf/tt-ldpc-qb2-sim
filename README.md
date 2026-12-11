@@ -1,6 +1,6 @@
 # Universal LDPC Decoder on Parallel Inference Processing Engines
 
-### NVIDIA DGX Spark Ring (1–4× Blackwell GB10 `sm_121`, 105.70 Gsps) & Tenstorrent QuietBox 2 (440 Blackhole Tensix Cores, 5.48 Gsps)
+### NVIDIA DGX Spark Ring (1–4× Blackwell GB10 `sm_121`, 108.75 Gsps — 1 Trillion Codewords @ 2.70 dB) & Tenstorrent QuietBox 2 (440 Blackhole Tensix Cores, 5.48 Gsps)
 
 **Author:** Dr. Christopher R. Jones  
 
@@ -12,9 +12,16 @@
 ![Kinara-AI Live GPU Lab — 4× DGX Spark 105.70 Gsps Waterfall vs. QuietBox 2 (40B-cert) Reference](docs/figures/ldpc_lab_live_qb2.png)
 *Same completed 4× DGX Spark Ring sweep overlaid against the **QuietBox 2 Circulant DMA (40B-cert)** reference curve, highlighting the `7×` lower error floor at `2.60 dB` and the `1.90–2.60 dB` live telemetry table.*
 
+> [!IMPORTANT]
+> ### 🏆 New Milestone — 1.00 Trillion (`10¹²`) Codewords Simulated at $E_b/N_0 = 2.70\text{ dB}$ (`108.75 Gsps`)
+> On the 4× NVIDIA DGX Spark Ring (`192` GB10 Blackwell SMs, `fp16x2` SIMD, `AMin* 2-Piece`, $\beta = 0.8400$, 200 max iters, unclipped), we have now simulated **`1,000,000,000,000` (`1.00 Trillion`) AR4JA Rate-1/2 codewords** at a single SNR point (`2.70 dB`) in **`5.23 hours`** (`18,832.85 s`), bringing the full `1.00–2.70 dB` curve to **`1.20 Trillion` total codewords**:
+> - **Scale of 1T Blocks:** **`2.048 Quadrillion`** ($2.048 \times 10^{15}$) transmitted channel symbols (`N_tx = 2048`) and **`1.024 Quadrillion`** ($1.024 \times 10^{15}$) decoded information bits (`K = 1024` — **`128 TB`** of decoded user payload) processed in one unattended run.
+> - **Ultra-Deep Error Floor Proof:** **`33` Frame Errors** → **`FER = 3.300e-11`** (`95% Garwood CI: [2.27e-11, 4.63e-11]`) and **`2,504` Bit Errors** → **`BER = 2.445e-12`** (`5.153` mean iters) — a **`3.33×`** further FER drop from `2.60 → 2.70 dB` (`21.2×` drop from `2.50 → 2.70 dB`) with **zero error-floor flattening**.
+> - **Sustained Throughput:** **`108.75 Gsps`** (`108,746.13 Msps` / **`54.37 Gbps`** decoded information bit rate — **`19.8×`** QuietBox 2).
+
 > [!TIP]
 > ### 📄 Comprehensive System Architecture & Research Monographs
-> - ⚡ **NVIDIA DGX Spark (`GB10 sm_121`) Technical Monograph:** [**`CUDA_GB10_architecture.md`**](engines/cuda_gb10/CUDA_GB10_architecture.md) — Native CUDA 13.0 zero-spill register-resident engine scaling to **`105.70 Gsps`** across 4× DGX Spark (**`200B`-block dual-run certified @ `2.60 dB`**, `FER = 1.250e-10`, **`BER = 1.139e-11`**).
+> - ⚡ **NVIDIA DGX Spark (`GB10 sm_121`) Technical Monograph:** [**`CUDA_GB10_architecture.md`**](engines/cuda_gb10/CUDA_GB10_architecture.md) — Native CUDA 13.0 zero-spill register-resident engine scaling to **`108.75 Gsps`** across 4× DGX Spark (**`1.00T` codewords @ `2.70 dB`**, `FER = 3.300e-11`, **`BER = 2.445e-12`**; **`200B`-block dual-run certified @ `2.60 dB`**).
 > - 📥 **Tenstorrent QuietBox 2 Comprehensive Monograph (23-Page PDF):** [**`QuietBox 2 AR4JA LDPC Comprehensive Architecture & DSN TDM Report.pdf`**](docs/QUIETBOX2_AR4JA_LDPC_COMPREHENSIVE_ARCHITECTURE_AND_DSN_TDM_REPORT.pdf) — Complete LaTeX technical monograph covering the 5.29–5.485 Gsps Circulant DMA 4-Codeword architecture, QuietBox 2 hardware and SWaP-C economics (`$9,999`), Tensix tile/face formation, universal support for all 9 CCSDS AR4JA codes, 40-billion-block deep error-floor certification, and global NASA Deep Space Network (DSN) TDM.
 > - 📜 **LaTeX Source:** [**`QUIETBOX2_AR4JA_LDPC_COMPREHENSIVE_ARCHITECTURE_AND_DSN_TDM_REPORT.tex`**](docs/QUIETBOX2_AR4JA_LDPC_COMPREHENSIVE_ARCHITECTURE_AND_DSN_TDM_REPORT.tex)
 > - 📖 **Companion Online Markdown Summary:** [**`QuietBox 2 AR4JA LDPC Decoder System Report.md`**](docs/QUIETBOX2_CIRCULANT_DMA_DECODER_SYSTEM_REPORT_AND_TRAPPING_SET_RESEARCH.md)
@@ -28,7 +35,7 @@ Characterizing Low-Density Parity-Check (LDPC) code performance in the asymptoti
 This project delivers a **universal, multi-gigabit LDPC Monte Carlo simulation and decoding engine** deployed on parallel AI/ML inference processing engines, demonstrated on both a **4× NVIDIA DGX Spark Ring (`GB10 sm_121`)** (**192 Blackwell SMs / 24,576 CUDA cores**) and the **Tenstorrent QuietBox 2 (QB2)** (**4 Tenstorrent Blackhole processors**, $2 \times 2$ mesh, **440 Tensix compute cores**).
 
 The repository provides three production-grade, silicon-verified decoder architectures:
-1. **NVIDIA DGX Spark Ring CUDA Engine (`engines/cuda_gb10/`, Blackwell `sm_121` Flagship)**: Native CUDA 13.0 zero-spill register-resident engine (`bf16` QB2 bit-exact, `fp32` IEEE, and `fp16x2` 2-CW SIMD) with inline stateless **Philox-4x32-10** + 64-bit deep-tail Box-Muller (`9.49σ` ceiling). Delivers **`22.65–28.57 Gsps`** on a single DGX Spark and **`105.38–105.70 Gsps`** sustained across a **4× DGX Spark Ring** (**`19.3×`** QB2), certified across **200 billion codewords at `2.60 dB`** (`25 FE`, **`FER = 1.250e-10`**, **`BER = 1.139e-11`**).
+1. **NVIDIA DGX Spark Ring CUDA Engine (`engines/cuda_gb10/`, Blackwell `sm_121` Flagship)**: Native CUDA 13.0 zero-spill register-resident engine (`bf16` QB2 bit-exact, `fp32` IEEE, and `fp16x2` 2-CW SIMD) with inline stateless **Philox-4x32-10** + 64-bit deep-tail Box-Muller (`9.49σ` ceiling). Delivers **`22.65–28.57 Gsps`** on a single DGX Spark and **`105.38–108.75 Gsps`** sustained across a **4× DGX Spark Ring** (**`19.8×`** QB2), certified across **`1.00 Trillion` codewords at `2.70 dB`** (`33 FE`, **`FER = 3.300e-11`**, **`BER = 2.445e-12`**) and **200 billion codewords at `2.60 dB`** (`25 FE`, **`FER = 1.250e-10`**, **`BER = 1.139e-11`**).
 2. **Tenstorrent QB2 Circulant DMA 4-Codeword Engine (Blackhole Flagship)**: Mobilizes native **512-bit L1 NOC DMA block transfers**, circulant slice alignment ($Z=128$), and 32-lane SFPU vector execution to achieve sustained throughputs of **$5.29\text{ Gsps}$** ($5,287.3\text{ Msps}$ at default $1,350\text{ MHz}$) and **$5.48\text{ Gsps}$** ($5,484.5\text{ Msps}$ / $2.74\text{ Gbps}$ information rate at $1,400\text{ MHz}$ ARC clock ceiling) across the 440-core mesh in full 200-iteration Monte Carlo sweeps.
 3. **Tenstorrent QB2 5-Worker Dual-Codeword Packed Scalar Engine (Baseline)**: Mobilizes **2,200 concurrent RISC-V compute workers** across the 440 Tensix cores, achieving sustained throughputs of **$166\text{--}174\text{ Msps}$**.
 
@@ -36,15 +43,15 @@ The target code is the standard **CCSDS AR4JA Rate-1/2 LDPC code** ($N=2560$, $K
 
 ---
 
-## NVIDIA DGX Spark Ring (`GB10` / `sm_121`): 105.70 Gsps Blackwell CUDA Engine
+## NVIDIA DGX Spark Ring (`GB10` / `sm_121`): 108.75 Gsps Blackwell CUDA Engine (1.00T Codewords @ 2.70 dB)
 
-The [`engines/cuda_gb10/`](engines/cuda_gb10/) engine is a **100% native NVIDIA CUDA 13.0 (`sm_121`)** port of Dr. Jones' 12-layer Row-Layered Gauss-Seidel Approximate-Min\* decoder, engineered specifically for the **NVIDIA GB10 Blackwell** memory hierarchy and orchestrated across **1–4× NVIDIA DGX Spark units**—including via the live multi-GPU web lab at **`https://ldpc.kinara-ai.com/`** (supporting real-time 4-node waterfall sweeps, parallel Auto-Sweep parameter optimization, a 3-mode Belief Damping $\beta(\text{Eb/N}_0)$ editor with inline SVG schedule preview, selectable reference overlays `Spark 197B` / `QB2 (40B)` / `JPL 2005`, and exact 95% Garwood Poisson error bars).
+The [`engines/cuda_gb10/`](engines/cuda_gb10/) engine is a **100% native NVIDIA CUDA 13.0 (`sm_121`)** port of Dr. Jones' 12-layer Row-Layered Gauss-Seidel Approximate-Min\* decoder, engineered specifically for the **NVIDIA GB10 Blackwell** memory hierarchy and orchestrated across **1–4× NVIDIA DGX Spark units**—including via the live multi-GPU web lab at **`https://ldpc.kinara-ai.com/`** (supporting real-time 4-node waterfall sweeps, parallel Auto-Sweep parameter optimization, a 3-mode Belief Damping $\beta(\text{Eb/N}_0)$ editor with inline SVG schedule preview, multi-select reference overlays `Spark 1T` / `QB2 (40B)` / `JPL 2005`, and exact 95% Garwood Poisson error bars).
 
-### 4× DGX Spark Ring Flagship Sweep (`1.00–2.60 dB`, `196.83B` Codewords in `64.5 min`)
+### 4× DGX Spark Ring Flagship Sweep (`1.00–2.70 dB`, `1.20 Trillion` Codewords — `1.00T` at `2.70 dB`)
 
-![4× DGX Spark Ring Flagship Waterfall (196.83B Codewords) vs. JPL 2005 & QuietBox 2](docs/figures/dgx_spark_4x_ar4ja_rate12_waterfall_vs_jpl2005.png)
+![4× DGX Spark Ring Flagship Waterfall (1.20T Codewords — 1.00T @ 2.70 dB) vs. JPL 2005 & QuietBox 2](docs/figures/dgx_spark_4x_ar4ja_rate12_waterfall_vs_jpl2005.png)
 
-Executed across 4× GB10 (`192 SMs`, `AMin* 2-Piece`, `fp16x2` SIMD, `200` max iterations, unclipped, `γ = 0.0000`, `Target FE = 50`, `Max Blocks = 100B`) using a **9-point SNR-scheduled belief damping profile** (`1.00:0.9800, 1.80:0.9600, 2.00–2.30:0.9500, 2.40:0.9100, 2.50:0.9000, 2.60:0.8500` — higher $\beta$ in the waterfall, lower $\beta$ in the error floor):
+Executed across 4× GB10 (`192 SMs`, `AMin* 2-Piece`, `fp16x2` SIMD, `200` max iterations, unclipped, `γ = 0.0000`, `Target FE = 50`) using a **10-point SNR-scheduled belief damping profile** (`1.00:0.9800, 1.80:0.9600, 2.00–2.30:0.9500, 2.40:0.9100, 2.50:0.9000, 2.60:0.8500, 2.70:0.8400` — higher $\beta$ in the waterfall, lower $\beta$ in the error floor):
 
 | $E_b/N_0$ (dB) | $\beta$ | Blocks Simulated | FE | **4× Spark FER** | **4× Spark BER** | QB2 FER ($\beta=0.9375$) | Mean Iter | **4× Ring Gsps** | Wall Time |
 | :---: | :---: | ---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -65,8 +72,22 @@ Executed across 4× GB10 (`192 SMs`, `AMin* 2-Piece`, `fp16x2` SIMD, `200` max i
 | **2.40** | `0.9100` | **19,454,000,000** | 50 | **`2.570e-09`** | **`2.307e-10`** | `3.208e-09` | `5.601` | **`100.48`** | `6.61 min` |
 | **2.50** | `0.9000` | **71,382,000,000** | 50 | **`7.005e-10`** | **`7.445e-11`** | `1.525e-09` | `5.381` | **`104.53`** | `23.31 min` |
 | **2.60** | `0.8500` | **100,000,000,000** | 11 | **`1.100e-10`** | **`8.857e-12`** | `8.000e-10` | `5.332` | **`105.38`** | `32.39 min` |
+| **2.70** | `0.8400` | **1,000,000,000,000** | **33** | **`3.300e-11`** | **`2.445e-12`** | — | `5.153` | **`108.75`** | **`5.23 hr`** |
 
-> **DGX Spark Breakthrough:** Across `196.83B` codewords (`403.1 trillion` transmitted symbols), SNR-scheduled damping outperforms the constant-$\beta$ QB2 baseline by **26%–48% lower FER** throughout the waterfall (`1.00–2.30 dB`), achieves **`2.18×` lower FER / `2.80×` lower BER** at `2.50 dB`, and reaches **`FER = 1.100e-10` / `BER = 8.857e-12`** across **`100B` codewords at `2.60 dB`** (**`7.27×` lower FER / `10.57×` lower BER** vs. QB2, `6.37×` drop from `2.50 → 2.60 dB`, zero trapping-set flattening). See [`engines/cuda_gb10/CUDA_GB10_architecture.md`](engines/cuda_gb10/CUDA_GB10_architecture.md) for the full microarchitectural derivation and PTX/SASS audit.
+> **DGX Spark Breakthrough (`1.20 Trillion` Total Codewords):** Across `1.197T` codewords (`2.451 quadrillion` transmitted channel symbols), SNR-scheduled damping outperforms the constant-$\beta$ QB2 baseline by **26%–48% lower FER** throughout the waterfall (`1.00–2.30 dB`), achieves **`2.18×` lower FER / `2.80×` lower BER** at `2.50 dB`, reaches **`FER = 1.100e-10` / `BER = 8.857e-12`** across `100B` codewords at `2.60 dB` (**`7.27×` lower FER / `10.57×` lower BER** vs. QB2), and continues cleanly down to **`FER = 3.300e-11` / `BER = 2.445e-12`** across **`1.00 Trillion` codewords at `2.70 dB`** (**`3.33×` further drop** from `2.60 → 2.70 dB`, **`21.2×` total drop** from `2.50 → 2.70 dB`, zero trapping-set flattening). See [`engines/cuda_gb10/CUDA_GB10_architecture.md`](engines/cuda_gb10/CUDA_GB10_architecture.md) for the full microarchitectural derivation and PTX/SASS audit.
+
+### 1-Trillion-Codeword (`10¹²`) Ultra-Deep Error Floor Certification at $E_b/N_0 = 2.70\text{ dB}$ ($\beta = 0.8400$)
+
+To push CCSDS AR4JA Rate-1/2 characterization directly into the $10^{-11}$ FER / $10^{-12}$ BER regime—well beyond any previously published hardware or software simulation—we executed a single continuous **`1,000,000,000,000`-codeword (`1.00T`)** Monte Carlo run at `2.70 dB`:
+
+| Metric (`Eb/N0 = 2.70 dB`, `fp16x2`, `AMin* 2-Piece`, $\beta = 0.8400$) | Measured Value | Significance / Scale |
+| :--- | :--- | :--- |
+| **Total Codewords Simulated** | **`1,000,000,000,000`** (`1.00T`) | `10×` deeper than our `100B` runs; `476×` deeper than JPL 2005 (`2.1B` max) |
+| **Transmitted Channel Symbols (`N_tx = 2048`)** | **`2.048 × 10¹⁵`** (`2.048 Quadrillion`) | Full 64-bit Philox-4x32-10 + Box-Muller AWGN (`9.49σ` tail ceiling) |
+| **Decoded Information Bits (`K = 1024`)** | **`1.024 × 10¹⁵`** (`1.024 Quadrillion`) | **`128 TB`** of decoded user payload processed in a single run |
+| **Frame Errors / FER (95% Garwood CI)** | **`33 FE`** → **`3.300e-11`** | Tight 95% Poisson CI: **`[2.27e-11, 4.63e-11]`** (zero floor flattening) |
+| **Bit Errors / BER (`K = 1024`)** | **`2,504 BE`** → **`2.445e-12`** | Mean **`75.9`** bit errors per failed frame; `5.153` mean iterations |
+| **Sustained 4× Ring Throughput & Wall Time** | **`108.75 Gsps`** (`54.37 Gbps` info) in **`5.23 hr`** | `18,832.85 s` (`~4.3 days` on QuietBox 2 @ `5.48 Gsps`; years on CPU clusters) |
 
 ### Dual-Run 200-Billion-Block Statistical Certification at $E_b/N_0 = 2.60\text{ dB}$ ($\beta = 0.8500$)
 
@@ -89,7 +110,7 @@ Two independent **`100B`-block** 4× DGX Spark runs (`409.6 trillion` transmitte
 | **On-Chip Scratchpad** | **19.2 MB SMEM** + **96 MB L2** | **100 KB SMEM / SM** + **24 MB L2** | 1.5 MB L1 SRAM / core (`660 MB` mesh) |
 | **Main Memory** | **512 GB** aggregate LPDDR5X (bypassed) | **128 GB** unified LPDDR5X (bypassed) | GDDR6 (bypassed during decode) |
 | **Concurrent Codewords** | **768–1,536** (disjoint Philox streams) | **192–384** (`fp32`/`bf16`/`fp16x2`) | 1,760 (`4/core`, BF16-RNE) |
-| **Sustained Throughput** | **`92–105.70 Gsps`** (**`105.70 Gsps`** @ `2.60 dB`) | **9.25–28.57 Gsps** (`2.0–2.2 dB`) | **4.91–5.48 Gsps** |
+| **Sustained Throughput** | **`92–108.75 Gsps`** (**`108.75 Gsps`** @ `2.70 dB`) | **9.25–28.57 Gsps** (`2.0–2.2 dB`) | **4.91–5.48 Gsps** |
 
 ### Inverted Blackwell Memory Hierarchy & Zero-Spill Register-Resident Dataflow
 
@@ -130,7 +151,7 @@ Compiled natively with `nvcc -O3 -std=c++17 -arch=sm_121 --ptxas-options=-v` (`c
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | **`bf16`** (`ldpc_ar4ja_bf16_kernel`) | **96** | `5,152 B` | **`0 B / 0 B`** | `240` / **`960`** | `9.25–11 Gsps` | **`36–44 Gsps`** | 100% bit-exact QuietBox 2 BF16-RNE match |
 | **`fp32`** (`ldpc_ar4ja_fp32_kernel`) | **120** | `10,272 B` | **`0 B / 0 B`** | `192` / **`768`** | `14.86–18 Gsps` | **`58–72 Gsps`** | Full IEEE FP32 reference (zero quantization) |
-| **`fp16x2`** (`ldpc_ar4ja_fp16x2_kernel`) | **127** | `10,320 B` | **`0 B / 0 B`** | `384` / **`1,536`** | `22.65–28.57 Gsps` | **`92–105.70 Gsps`** | 2 CWs/blk `half2` SIMD, `±512` clamp, per-lane latch |
+| **`fp16x2`** (`ldpc_ar4ja_fp16x2_kernel`) | **127** | `10,320 B` | **`0 B / 0 B`** | `384` / **`1,536`** | `22.65–28.57 Gsps` | **`92–108.75 Gsps`** | 2 CWs/blk `half2` SIMD, `±512` clamp, per-lane latch |
 | **`noise_stats_kernel`** | **60** | `17,408 B` | **`0 B / 0 B`** | — | **`32.17 Gs/s`** | — | 1B-sample AWGN moments & deep-tail validator |
 
 - **Runtime-Selectable Check-Node Algorithms (`--algo`):** All four rules (`amin2` Dr. Jones 2-piece, `amin3` 3-piece convex hull, `minsum` Normalized/Offset Min-Sum, and `exact` Jacobi Log-MAP) share the identical pairwise tree and apply final-output damping $\beta$ and offset $\gamma$ uniformly:
@@ -278,7 +299,7 @@ To verify zero accuracy regression across Stage 1/3/5 kernel optimizations and $
 
 ---
 
-### Throughput Evolution: From Scalar to 5.48 Gsps Silicon (and 105.70 Gsps on DGX Spark)
+### Throughput Evolution: From Scalar to 5.48 Gsps Silicon (and 108.75 Gsps on DGX Spark)
 
 The progression of decoder architectures on the QuietBox 2—and the leap to the NVIDIA DGX Spark Ring—demonstrates the power of hardware-aligned data movement and vector math:
 
@@ -308,7 +329,7 @@ Measured Throughput across 440 Tensix Cores (AR4JA Rate-1/2, 200 Iterations):
 
 | Architecture Implementation | Codewords / Core | Workers / Core | Primary Bottleneck / Mechanism | Sustained Throughput | Time to $10^{10}$ Blocks ($20.48\text{T}$ Syms) |
 | :--- | :---: | :---: | :--- | :---: | :---: |
-| **4× NVIDIA DGX Spark Ring (`192 SMs fp16x2`)** | **1,536** *(4×48 SMs)* | 128 thr/blk | Disjoint Philox 4-node ring (`~0.80 IPC`, `0 MB` DRAM) | **$105.70\text{ Gsps}$** *(19.3× QB2)* | **`3.2 min`** *(32.3 min / $10^{11}$)* |
+| **4× NVIDIA DGX Spark Ring (`192 SMs fp16x2`)** | **1,536** *(4×48 SMs)* | 128 thr/blk | Disjoint Philox 4-node ring (`~0.80 IPC`, `0 MB` DRAM) | **$108.75\text{ Gsps}$** *(19.8× QB2)* | **`3.1 min`** *(5.23 hr / $10^{12}$)* |
 | **1× NVIDIA DGX Spark (`GB10 fp16x2`)** | **384** *(48 SMs)* | 128 thr/blk | Register-resident $R_{m,d}$ (`0 B` spill) + `half2` SIMD | **$22.65\text{--}28.57\text{ Gsps}$** | **$11.9\text{--}15.1\text{ minutes}$** |
 | **QB2 Circulant DMA 4-CW (Optimized `1,400 MHz`)**| **4** | **3 (B/N/T1)** | **Stateful 512-bit DMA + Fused SFPU + `1,400 MHz` Boost** | **$5,484.5\text{ Msps}$ ($5.48\text{ Gsps}$)** | **$62.2\text{ minutes}$** |
 | **QB2 Circulant DMA 4-CW (Optimized `1,350 MHz`)**| **4** | **3 (B/N/T1)** | **Stateful 512-bit DMA + Fused SFPU (`3,481.0 cyc/tile`)** | **$5,287.3\text{ Msps}$ ($5.29\text{ Gsps}$)** | **$64.6\text{ minutes}$** |
@@ -372,12 +393,12 @@ Evaluated branchlessly on both Blackwell CUDA cores and the Tensix SFPU vector f
 
 ```text
 ├── engines/
-│   ├── cuda_gb10/                        # Flagship 105.70 Gsps NVIDIA DGX Spark (GB10 sm_121) CUDA Engine
+│   ├── cuda_gb10/                        # Flagship 108.75 Gsps NVIDIA DGX Spark (GB10 sm_121) CUDA Engine
 │   │   ├── ldpc_gb10.cu                  # Zero-spill sm_121 kernels (bf16, fp32, fp16x2) & gatekeepers
 │   │   ├── ar4ja_circulant_table.h       # Verified 12-layer Z=128 conflict-free circulant tables
 │   │   ├── gen_ar4ja_layers.py           # Matrix parser & 7,680-edge conflict-free verifier
 │   │   ├── Makefile                      # Native CUDA 13.0 sm_121 build rules
-│   │   └── CUDA_GB10_architecture.md     # Full GB10 architecture monograph & 196.83B benchmark tables
+│   │   └── CUDA_GB10_architecture.md     # Full GB10 architecture monograph & benchmark tables
 │   ├── circulant_dma_4cw/                # Tenstorrent QB2 5.29 - 5.48 Gsps Circulant DMA Engine
 │   │   ├── compute_trisc.cpp             # TRISC1 32-lane SFPU Vector Approx-Min* & Remez Box-Muller kernel
 │   │   ├── reader_brisc.cpp              # BRISC Stateful 512-bit DMA gather/scatter & info parity scan (Faces 0 & 2)
@@ -402,7 +423,7 @@ Evaluated branchlessly on both Blackwell CUDA cores and the Tensix SFPU vector f
 │   ├── figures/
 │   │   ├── ldpc_lab_live_jpl2005.png     # Live GPU Lab screen grab (105.70 Gsps vs. JPL 2005)
 │   │   ├── ldpc_lab_live_qb2.png         # Live GPU Lab screen grab (105.70 Gsps vs. QB2 40B-cert)
-│   │   ├── dgx_spark_4x_ar4ja_rate12_waterfall_vs_jpl2005.png # 4x DGX Spark (196.83B) vs. JPL 2005 & QB2
+│   │   ├── dgx_spark_4x_ar4ja_rate12_waterfall_vs_jpl2005.png # 4x DGX Spark (1.20T blks; 1.00T @ 2.70 dB) vs. JPL 2005 & QB2
 │   │   ├── ar4ja_rate12_3dataset_waterfall_comparison.png # 3-Dataset QB2 vs. JPL 2005 waterfall
 │   │   └── ar4ja_h_matrix_tiles_and_faces_spy_plot.png # Parity-check matrix & Tensix mapping
 │   ├── QUIETBOX2_CIRCULANT_DMA_DECODER_SYSTEM_REPORT_AND_TRAPPING_SET_RESEARCH.pdf # Publication PDF
