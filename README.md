@@ -116,32 +116,11 @@ Two independent **`100B`-block** 4× DGX Spark runs (`409.6 trillion` transmitte
 
 On Tenstorrent Blackhole, `1.5 MB` of L1 SRAM per core makes SRAM-resident check messages natural while the 8-LReg SFPU register file is scarce. On NVIDIA GB10, the hierarchy is **inverted**: the **Register File (`256 KB/SM`)** is `2.56×` larger than Shared Memory (`100 KB/SM`). `ldpc_gb10.cu` exploits this inversion directly—holding only the 2,560 variable-node posteriors $L_v$ in bank-conflict-free Shared Memory while pinning **all 60 check-node messages per thread permanently inside static `#pragma unroll` registers**:
 
-```text
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│              NVIDIA GB10 (48 SMs, 6,144 CUDA Cores @ 2.42–3.00 GHz)                    │
-│       Persistent Atomic Work-Queue: 4–5 Blocks/SM (192–384 CWs/Spark; 1,536/Ring)      │
-├────────────────────────────────────────────────────────────────────────────────────────┤
-│  PER THREADBLOCK (128 Threads = 4 Warps | 1 CW in bf16/fp32, 2 CWs in fp16x2 SIMD)     │
-│                                                                                        │
-│  ┌──────────────────────────────────────────────────────────────────────────────────┐  │
-│  │ SHARED MEMORY (5.12 KB in bf16 | 10.24 KB in fp32 / fp16x2)                      │  │
-│  │   smem_L[0..2047]   : Transmitted Variable Node Posteriors (L_v)                 │  │
-│  │   smem_L[2048..2559]: Punctured Variable Nodes (initialized to 0.0)              │  │
-│  │   Zero-Conflict Map : v(tid) = col_base + ((tid + shift) & 127)  [12 layers]     │  │
-│  └──────────────────────────────▲─────────────────────────────┬─────────────────────┘  │
-│                                 │ STS (L_new)                 │ LDS (L_v)              │
-│  ┌──────────────────────────────┴─────────────────────────────▼─────────────────────┐  │
-│  │ THREAD-LOCAL REGISTER FILE (96–127 Regs/Thread — 0 BYTES SPILL!)                 │  │
-│  │   Thread tid ∈ [0..127] permanently owns 12 check nodes (60 edges total):        │  │
-│  │     • R6[8][6] (48 edges, Layers 0..7)  +  R3[4][3] (12 edges, Layers 8..11)     │  │
-│  │     • Compile-time #pragma unroll + constexpr tables -> 100% static reg names    │  │
-│  │     • Check-message traffic to SMEM / L2 / LPDDR5X = ZERO!                       │  │
-│  └──────────────────────────────────────────────────────────────────────────────────┘  │
-│                                                                                        │
-│  DECODE LOOP: 12 conflict-free Z=128 layers -> __syncthreads_or() exact syndrome exit  │
-│  NOISE ENGINE: Inline Philox-4x32-10 + 64-bit Box-Muller (9.49σ ceiling, 0 B state)    │
-└────────────────────────────────────────────────────────────────────────────────────────┘
-```
+![NVIDIA Blackwell GB10 SM — AR4JA LDPC Dataflow & Memory Architecture (2-CW Packed __half2 SIMD)](docs/figures/gb10_sm_ldpc_dataflow_block_diagram.png)
+*Single NVIDIA Blackwell GB10 SM (`sm_121`) hardware dataflow decoding 2 packed AR4JA Rate-1/2 codewords in `__half2` SIMD (`4` resident blocks/SM = `8` CWs/SM, `127` regs/thread, `0 B` spill, `2,670` SM-cycles per 2-CW iteration — `26.1×` fewer cycles per CW-iteration than a Blackhole Tensix core). Vector original: [`gb10_sm_ldpc_dataflow_block_diagram.svg`](docs/figures/gb10_sm_ldpc_dataflow_block_diagram.svg).*
+
+![GB10 SM Row-Layered AR4JA LDPC — 2-Iteration Graph Edge-Message Evolution](docs/figures/gb10_sm_2iter_edge_message_flow.png)
+*Companion 2-iteration edge-message evolution tracing a shared variable node $v^*$ (`smem_L[v*]`) and register-resident check messages (`R6[8][6]`, `R3[4][3]`) across Iteration 1 (`iter = 0`, cold start) and Iteration 2 (`iter = 1`, extrinsic prior subtraction, in-place RF replacement, and per-lane convergence latching). Vector original: [`gb10_sm_2iter_edge_message_flow.svg`](docs/figures/gb10_sm_2iter_edge_message_flow.svg).*
 
 ### Metal-Level `sm_121` Kernel Resources (`ptxas -v`), Precision Modes & Algorithms
 
@@ -424,6 +403,8 @@ Evaluated branchlessly on both Blackwell CUDA cores and the Tensix SFPU vector f
 │   │   ├── ldpc_lab_live_jpl2005.png     # Live GPU Lab screen grab (105.70 Gsps vs. JPL 2005)
 │   │   ├── ldpc_lab_live_qb2.png         # Live GPU Lab screen grab (105.70 Gsps vs. QB2 40B-cert)
 │   │   ├── dgx_spark_4x_ar4ja_rate12_waterfall_vs_jpl2005.png # 4x DGX Spark (1.20T blks; 1.00T @ 2.70 dB) vs. JPL 2005 & QB2
+│   │   ├── gb10_sm_ldpc_dataflow_block_diagram.{png,svg} # Single GB10 SM 2-CW __half2 dataflow & memory blueprint
+│   │   ├── gb10_sm_2iter_edge_message_flow.{png,svg} # 2-iteration row-layered graph edge-message evolution
 │   │   ├── ar4ja_rate12_3dataset_waterfall_comparison.png # 3-Dataset QB2 vs. JPL 2005 waterfall
 │   │   └── ar4ja_h_matrix_tiles_and_faces_spy_plot.png # Parity-check matrix & Tensix mapping
 │   ├── QUIETBOX2_CIRCULANT_DMA_DECODER_SYSTEM_REPORT_AND_TRAPPING_SET_RESEARCH.pdf # Publication PDF
